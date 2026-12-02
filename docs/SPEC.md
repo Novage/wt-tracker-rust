@@ -439,7 +439,9 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   binding is released at the expiry tick and can bind again. Moves are forced by a crowd of
   pinned idle connections (new content avoids the crowded worker), so they happen however the
   OS spreads accepts. `placement.rs` unit tests: claim / release semantics, 8 threads claiming
-  1000 hashes concurrently (one owner each), the placement choices, busy averaging.
+  1000 hashes concurrently (one owner each), the placement choices (also a connection's home:
+  only a saturated owner is avoided; staying on a clearly less busy accepting worker; leaving a
+  saturated accepting owner for the less busy pick), busy averaging.
 - WebSocket framing: `ws/codec.rs` unit tests (RFC 6455 example frame, every length boundary at
   every split point, protocol errors and close codes, fragment reassembly and misuse, unmasking)
   and a property test with tungstenite as the oracle: random messages (incl. the 125/126 and
@@ -770,9 +772,16 @@ Strong: one 600k-membership state split across N shards by `swarm % N`. Weak: ev
   session cache covered ~2 s of handshakes, so reconnects rarely resumed; stateless session
   tickets (§13.2) now let them resume. Expected: up to ~20% less egress if browsers resume;
   to be measured in production.
-- **Placement, open (research):** creation-time balance cannot foresee popularity — a piece of
-  content that outgrows one core stays on it (only its new hashes spill); fixing that needs
-  moving live swarms or connections. Swarm-creation races in a mass reconnect (after a restart)
+- **Placement, hot content (connections done, ADR-001; swarms open, research):** creation-time
+  balance cannot foresee popularity. In production one stream filled one worker while the other
+  had room: 2026-10-18 97% vs 45% busy at 216k peers; 2026-11-19 100% at 58k peers of that
+  worker (5.9k failed TLS handshakes per minute, 340k listen overflows); 2026-11-28/29 (live
+  football, 160k peers) a worker ≥ 80% busy up to 159 min a day, ~900k listen overflows a day.
+  Most of the work per message is per connection (TLS, framing, parsing ~80%), so new
+  connections now avoid a saturated owner (§13.3, `wt_spilled_connections_total`); connections
+  placed earlier stay, and the swarms of one content stay on one shard (its shard work, encoding
+  and the TLS handshakes of its own accepts remain there). Splitting a swarm over shards stays
+  research, for when the owner's shard work itself is the limit. Swarm-creation races in a mass reconnect (after a restart)
   can split a content until its swarms empty. Clients that put unrelated torrents on one socket
   (webtorrent / bittorrent-tracker) still cross workers. Accepts: on macOS all workers share
   one listening socket and one worker may accept most connections (they move afterwards, but
@@ -988,10 +997,19 @@ Unknown fields are ignored. Invalid config (wrong types, both origin lists, half
   - **new hash of a placed connection** (audio, a new quality): the connection's worker, unless
     it is ≥ 80% busy and the less busy pick is at least 20 points less busy (spill; splits the
     content, so only when the worker is saturated).
+  - **home of a connection at its first announce** (ADR-001, `for_connection`): the owner `o` of
+    the announced info_hash (existing or just placed), unless `o` is ≥ 80% busy. Then: the
+    accepting worker, if it is not `o` and at least 20 points less busy than `o`; else the less
+    busy of the two picks, if at least 20 points less busy than `o`; else `o`. A connection whose
+    home is not `o` does its TLS, framing and parsing there and sends its requests to `o`'s
+    shard (remote path, below); counted in `wt_spilled_connections_total`. The swarms stay on
+    `o`'s shard.
 - **Moving at the first message** (`content`): a connection's first message decides. An
-  announce whose `h` is owned by (or newly placed on) another worker → nothing is applied, the
-  connection is detached (§13.2) with that message and sent to the owner (`Adopt` event). The
-  owner registers a new `ConnId`, applies the message, then resumes the connection (input that
+  announce whose home (above: the owner of `h`, or a less busy worker when the owner is
+  saturated) is another worker → nothing is applied, the connection is detached (§13.2) with
+  that message and sent to its home (`Adopt` event). The home registers a new `ConnId` (as
+  placed), handles the message (on its shard, or sent to the owner's), then resumes the
+  connection (input that
   arrived with it is processed after it, in order). The old slot is freed without a disconnect:
   no shard holds the old id. Any other first message (scrape, stop, answer, a local announce)
   keeps the connection on its accepting worker. After its first message a connection never
@@ -1138,6 +1156,7 @@ the hot path) and gathered as in §13.4. Families:
 | `wt_deflate_bytes_total`, `wt_inflate_bytes_total` | counter | worker, `stage` | `before`, `after` compression / inflating |
 | `wt_routed_requests_total` | counter | worker, `target` | `local` / `remote`: requests of the worker's connections applied to its own shard / sent to another (scrape gathers not counted) |
 | `wt_moved_connections_total` | counter | worker | connections that moved to the worker (§13.3) |
+| `wt_spilled_connections_total` | counter | worker | connections the worker kept away from their content's saturated worker at their first announce: they stayed or moved to a less busy worker (§13.3, ADR-001) |
 | `wt_expired_peers_total` | counter | worker | peers removed by expiry |
 | `wt_dropped_messages_total` | counter | – | messages dropped by `maxBackpressure` |
 | `wt_directory_entries` | gauge | – | info_hashes bound in the directory (`content`) |

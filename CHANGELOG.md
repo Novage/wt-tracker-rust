@@ -77,6 +77,11 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- Content placement: when the worker of a very popular stream is saturated (≥ 80% busy), its new
+  connections stay on, or move to, a clearly less busy worker, which does their TLS, framing and
+  parsing and sends their requests to the stream's shard (ADR-001). In production one live
+  stream kept one core at 100% while the other had room. New metric
+  `wt_spilled_connections_total`.
 - The `rejected_message` log line also has the connection's `origin`, and for an unknown
   announce event the value it had (`event_value`), to see which client sends it.
 - `"event":"paused"` (BEP 21 partial seed, sent by libtorrent and Transmission on every announce

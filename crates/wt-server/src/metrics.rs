@@ -493,6 +493,14 @@ pub(crate) async fn render(me: &Rc<Worker>) -> String {
         |s| s.moved_in,
     );
     t.per_worker(
+        "wt_spilled_connections_total",
+        "counter",
+        "Connections the worker kept away from their content's saturated worker at their first \
+         announce (they stayed or moved to a less busy worker).",
+        &stats,
+        |s| s.spilled,
+    );
+    t.per_worker(
         "wt_expired_peers_total",
         "counter",
         "Peers removed by expiry.",

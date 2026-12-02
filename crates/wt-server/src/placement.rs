@@ -164,6 +164,24 @@ pub(crate) fn for_new_hash(loads: &[Load], me: usize, pick: [usize; 2]) -> usize
     }
 }
 
+/// Worker for a connection whose first announce is for content of worker `owner`, accepted by
+/// worker `me`: `owner`, unless it is saturated (ADR-001). Then the connection stays on `me` or
+/// moves to the less busy of `pick`, if clearly less busy, and its requests go to `owner`'s
+/// shard from there: its TLS, framing and parsing leave the saturated worker.
+pub(crate) fn for_connection(loads: &[Load], owner: usize, me: usize, pick: [usize; 2]) -> usize {
+    let owner_busy = loads[owner].busy;
+    if owner_busy < SPILL_BUSY {
+        return owner;
+    }
+    let clearly_less_busy = |w: usize| loads[w].busy + SPILL_MARGIN <= owner_busy;
+    if me != owner && clearly_less_busy(me) {
+        return me;
+    }
+    let [a, b] = pick;
+    let best = if loads[b].busy < loads[a].busy { b } else { a };
+    if clearly_less_busy(best) { best } else { owner }
+}
+
 /// Two distinct random workers (the same one twice if there is only one).
 pub(crate) fn pick_two(rng: &mut fastrand::Rng, workers: usize) -> [usize; 2] {
     let a = rng.usize(..workers);
@@ -243,6 +261,18 @@ mod tests {
         assert_eq!(for_new_hash(&busy(&[900, 850, 800, 900]), 0, [1, 2]), 0);
         // Saturated: the less busy of the two picks.
         assert_eq!(for_new_hash(&busy(&[950, 600, 300, 100]), 0, [1, 2]), 2);
+    }
+
+    #[test]
+    fn connections_avoid_only_a_saturated_owner() {
+        // Owner not saturated: move there (or stay, if accepted there).
+        assert_eq!(for_connection(&busy(&[700, 0, 0]), 0, 1, [1, 2]), 0);
+        // Saturated owner: stay on a clearly less busy accepting worker.
+        assert_eq!(for_connection(&busy(&[950, 600, 0]), 0, 1, [0, 2]), 1);
+        // Accepted by the saturated owner: move to the less busy pick.
+        assert_eq!(for_connection(&busy(&[950, 600, 300]), 0, 0, [0, 2]), 2);
+        // Everyone as busy: the owner after all.
+        assert_eq!(for_connection(&busy(&[900, 850, 800]), 0, 1, [1, 2]), 0);
     }
 
     #[test]

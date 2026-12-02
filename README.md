@@ -14,7 +14,9 @@ A multi-core [WebTorrent](https://webtorrent.io/) tracker in Rust: a port of
   [`monitoring/`](monitoring/README.md) (free with Grafana Cloud).
 - **Multi-core without cross-thread traffic:** one tracker shard per core. The swarms of one piece
   of content (video, audio, every quality) share a shard, and a connection moves to that shard at
-  its first announce, so its requests are handled on one core.
+  its first announce, so its requests are handled on one core. When that core is saturated (a
+  very popular stream), new connections stay on a less busy core and only send their requests
+  to the stream's shard.
 - **Own WebSocket implementation:** RFC 6455 framing that reads every connection into one buffer
   per worker thread, as uWebSockets does. TLS (rustls) works on the same buffers, and
   permessage-deflate is negotiated like the JS tracker's default. It passes all 517 cases of the

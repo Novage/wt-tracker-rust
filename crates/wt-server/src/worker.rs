@@ -80,6 +80,8 @@ pub(crate) struct ShardStats {
     pub remote_requests: u64,
     /// Connections that moved to this worker.
     pub moved_in: u64,
+    /// Connections this worker kept away from their content's saturated worker (ADR-001).
+    pub spilled: u64,
     /// Messages this shard produced, per kind (JSON bytes before framing and compression).
     pub sent: wt_proto::Counters,
     /// Messages received from this worker's connections, per kind.
@@ -207,6 +209,7 @@ pub(crate) struct Worker {
     local_requests: Cell<u64>,
     remote_requests: Cell<u64>,
     moved_in: Cell<u64>,
+    spilled: Cell<u64>,
     received: Cell<Received>,
     closed: Counts<{ CloseReason::COUNT }>,
     rejected: Counts<{ RejectReason::COUNT }>,
@@ -232,6 +235,7 @@ impl Worker {
             local_requests: Cell::new(0),
             remote_requests: Cell::new(0),
             moved_in: Cell::new(0),
+            spilled: Cell::new(0),
             received: Cell::new(Received::default()),
             closed: Counts::default(),
             rejected: Counts::default(),
@@ -330,6 +334,14 @@ impl Worker {
             placement::for_new_hash(&loads, self.id, pick)
         };
         directory.claim(key, choice)
+    }
+
+    /// The worker for a connection whose first announce is for content of `owner`: `owner`,
+    /// unless it is saturated (spec §13.3).
+    fn connection_home(&self, owner: usize) -> usize {
+        let loads = self.shared.loads.snapshot();
+        let pick = placement::pick_two(&mut self.rng.borrow_mut(), self.shared.workers);
+        placement::for_connection(&loads, owner, self.id, pick)
     }
 
     /// Bind before create: an announce from another worker for a swarm this shard does not
@@ -602,8 +614,14 @@ impl Worker {
         match message.route_info_hash() {
             Some(info_hash) if matches!(message, Message::Announce { .. }) => {
                 let shard = self.announce_shard(info_hash.as_bytes(), first);
-                if first && shard != self.id && !self.hashed() {
-                    return Ok(Routed::Move(shard));
+                if first && !self.hashed() {
+                    let home = self.connection_home(shard);
+                    if home != shard {
+                        self.spilled.set(self.spilled.get() + 1);
+                    }
+                    if home != self.id {
+                        return Ok(Routed::Move(home));
+                    }
                 }
                 let mut conns = self.conns.borrow_mut();
                 if let Some(entry) = conns.get_mut(conn_slot(conn)) {
@@ -834,6 +852,7 @@ impl Worker {
             local_requests: self.local_requests.get(),
             remote_requests: self.remote_requests.get(),
             moved_in: self.moved_in.get(),
+            spilled: self.spilled.get(),
             sent,
             received: self.received.get(),
             io: io_counters(),
