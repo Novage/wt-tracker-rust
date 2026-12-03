@@ -105,6 +105,9 @@ pub(crate) type TopSwarms = (Vec<(Vec<u8>, u32)>, usize);
 /// `/origins` (spec §13.7). `announced`: connections that announced at least once.
 pub(crate) type OriginCounts = Vec<(Box<str>, u32, u32)>;
 
+/// Events from other workers handled before the inbox yields to the worker's other tasks.
+const INBOX_CHUNK: usize = 256;
+
 /// How long a stats gather waits for each other worker.
 const STATS_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -716,63 +719,72 @@ impl Worker {
     /// Events from other workers, a batch at a time; outgoing messages dispatched once per batch.
     async fn inbox(self: Rc<Self>, mut rx: mpsc::UnboundedReceiver<Vec<Event>>) {
         while let Some(events) = rx.recv().await {
-            let mut rejected = Vec::new();
-            {
-                let mut shard = self.shard.borrow_mut();
-                let mut encoder = self.encoder.borrow_mut();
-                let now = self.now();
-                for event in events {
-                    match event {
-                        Event::Request { conn, message } => {
-                            let misrouted = self.misrouted(&shard, &message.message());
-                            if let Some(owner) = misrouted {
-                                // Rare: the binding changed while the request was in flight.
-                                self.push_remote(owner, Event::Request { conn, message });
-                                self.track(conn, owner);
-                                continue;
+            let mut events = events.into_iter();
+            loop {
+                let mut rejected = Vec::new();
+                {
+                    let mut shard = self.shard.borrow_mut();
+                    let mut encoder = self.encoder.borrow_mut();
+                    let now = self.now();
+                    for event in events.by_ref().take(INBOX_CHUNK) {
+                        match event {
+                            Event::Request { conn, message } => {
+                                let misrouted = self.misrouted(&shard, &message.message());
+                                if let Some(owner) = misrouted {
+                                    // Rare: the binding changed while the request was in flight.
+                                    self.push_remote(owner, Event::Request { conn, message });
+                                    self.track(conn, owner);
+                                    continue;
+                                }
+                                if let Err(e) = wt_proto::apply(
+                                    &mut shard,
+                                    now,
+                                    conn,
+                                    &message.message(),
+                                    &mut encoder,
+                                ) {
+                                    self.reject(&e, conn, None);
+                                    rejected.push(conn);
+                                }
                             }
-                            if let Err(e) = wt_proto::apply(
-                                &mut shard,
-                                now,
-                                conn,
-                                &message.message(),
-                                &mut encoder,
-                            ) {
-                                self.reject(&e, conn, None);
-                                rejected.push(conn);
+                            Event::Disconnect { conn } => shard.disconnect(conn, &mut *encoder),
+                            Event::Deliver { conn, message } => {
+                                self.deliver_local(conn, Out::Text(message))
                             }
+                            Event::Close { conn } => rejected.push(conn),
+                            Event::Scrape { info_hashes, reply } => {
+                                let _ = reply.send(scrape_entries(&shard, &info_hashes));
+                            }
+                            Event::Stats { reply } => {
+                                let _ = reply.send(self.shard_stats(&shard, encoder.counters()));
+                            }
+                            Event::Swarm { info_hash, reply } => {
+                                let _ = reply.send(shard.swarm_stats(&info_hash).map(|s| s.peers));
+                            }
+                            Event::Swarms { top, reply } => {
+                                let _ = reply.send(top_swarms(&shard, top));
+                            }
+                            Event::Origins { reply } => {
+                                let _ = reply.send(self.origin_counts());
+                            }
+                            Event::Adopt(adopt) => {
+                                spawn_local(conn::adopted(self.clone(), *adopt));
+                            }
+                            Event::Track { conn, shard } => self.track(conn, shard),
                         }
-                        Event::Disconnect { conn } => shard.disconnect(conn, &mut *encoder),
-                        Event::Deliver { conn, message } => {
-                            self.deliver_local(conn, Out::Text(message))
-                        }
-                        Event::Close { conn } => rejected.push(conn),
-                        Event::Scrape { info_hashes, reply } => {
-                            let _ = reply.send(scrape_entries(&shard, &info_hashes));
-                        }
-                        Event::Stats { reply } => {
-                            let _ = reply.send(self.shard_stats(&shard, encoder.counters()));
-                        }
-                        Event::Swarm { info_hash, reply } => {
-                            let _ = reply.send(shard.swarm_stats(&info_hash).map(|s| s.peers));
-                        }
-                        Event::Swarms { top, reply } => {
-                            let _ = reply.send(top_swarms(&shard, top));
-                        }
-                        Event::Origins { reply } => {
-                            let _ = reply.send(self.origin_counts());
-                        }
-                        Event::Adopt(adopt) => {
-                            spawn_local(conn::adopted(self.clone(), *adopt));
-                        }
-                        Event::Track { conn, shard } => self.track(conn, shard),
                     }
                 }
-            }
-            let batch = self.encoder.borrow_mut().take();
-            self.dispatch(batch);
-            for conn in rejected {
-                self.close_rejected(conn);
+                let batch = self.encoder.borrow_mut().take();
+                self.dispatch(batch);
+                for conn in rejected {
+                    self.close_rejected(conn);
+                }
+                // The worker's connections run between chunks and between batches: a busy
+                // owner's inbox (requests of spilled connections) must not stall them.
+                tokio::task::yield_now().await;
+                if events.as_slice().is_empty() {
+                    break;
+                }
             }
         }
     }

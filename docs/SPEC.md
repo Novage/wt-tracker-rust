@@ -780,8 +780,12 @@ Strong: one 600k-membership state split across N shards by `swarm % N`. Weak: ev
   Most of the work per message is per connection (TLS, framing, parsing ~80%), so new
   connections now avoid a saturated owner (§13.3, `wt_spilled_connections_total`); connections
   placed earlier stay, and the swarms of one content stay on one shard (its shard work, encoding
-  and the TLS handshakes of its own accepts remain there). Splitting a swarm over shards stays
-  research, for when the owner's shard work itself is the limit. Swarm-creation races in a mass reconnect (after a restart)
+  and the TLS handshakes of its own accepts remain there). First production peak after the
+  deploy (2026-12-03 00:00 UTC, 171k peers): connections spread, but the owner's inbox ran
+  through the spilled connections' requests without yielding: 18 `worker_not_responding`, 54.8k
+  failed TLS handshakes per minute (12–21k before), +20% CPU per peer. The inbox now yields
+  every 256 events and after every batch (§13.3); to be measured at the next peak. Splitting a
+  swarm over shards stays research, for when the owner's shard work itself is the limit. Swarm-creation races in a mass reconnect (after a restart)
   can split a content until its swarms empty. Clients that put unrelated torrents on one socket
   (webtorrent / bittorrent-tracker) still cross workers. Accepts: on macOS all workers share
   one listening socket and one worker may accept most connections (they move afterwards, but
@@ -1022,6 +1026,11 @@ Unknown fields are ignored. Invalid config (wrong types, both origin lists, half
   - a stop whose ids cannot match → nothing; an answer whose `info_hash` cannot be a key → the
     local shard, which drops it (§5.3);
   - scrape of several hashes → gathered (§13.4); without `info_hash` → nothing (§8).
+- A worker's inbox (events from other workers) handles at most 256 events (`INBOX_CHUNK`) before
+  it dispatches their output and yields to the worker's other tasks, and it yields after every
+  batch too: a busy owner's inbox, full of requests of spilled connections, must not keep its
+  own connections, accepts and TLS handshakes waiting (production, 2026-12-03 00:00 UTC, before
+  this: 18 `worker_not_responding` and 54.8k failed TLS handshakes per minute on the owner).
 - The owning shard's output is encoded once per batch (`Encoder::take`): each message is a slice
   of one buffer, delivered to its connection's queue (local) or batched per destination worker
   (one channel send per destination per scheduler tick).

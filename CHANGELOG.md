@@ -111,6 +111,10 @@ All notable changes to this project are listed here. The format follows
 
 ### Fixed
 
+- A worker's inbox (requests from other workers) could keep its connections waiting for more
+  than a second: it went through batch after batch without yielding. With spilled connections
+  (ADR-001) the owner of a big stream stalled (production: 18 `worker_not_responding`, 54.8k
+  failed TLS handshakes per minute). It now yields every 256 events and after every batch.
 - One message without `info_hash` (`{"action":"scrape"}`) made a worker stop for seconds and,
   after it, grow its memory by gigabytes (production: 3.2 → 6.9 GiB on 2026-10-24). A scrape
   without `info_hash` now gets no reply (as aquatic_ws; the JS tracker replies with every swarm),
