@@ -157,7 +157,7 @@ fn default_max_backpressure() -> usize {
 }
 
 fn default_max_pending_connections() -> usize {
-    2048
+    16384
 }
 fn default_host() -> String {
     "0.0.0.0".into()

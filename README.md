@@ -99,7 +99,7 @@ Settings this server adds (all optional):
 | `maxBackpressure` | 1 MiB | queued outgoing bytes per connection before messages to it are dropped |
 | `indexHtml` | `./index.html` if present | page served at `GET /` |
 | `shutdownTimeout` | `5` | seconds to wait for connections to close on SIGTERM / SIGINT |
-| `maxPendingConnections` | `2048` | connections still in their TLS / HTTP handshake, for the whole server; at the limit a worker stops accepting until one finishes, so overload waits in the kernel queue instead of in memory (0 = no limit) |
+| `maxPendingConnections` | `16384` | connections still in their TLS / HTTP handshake, for the whole server; at the limit a worker stops accepting until one finishes, so overload waits in the kernel queue instead of in memory (0 = no limit) |
 | `logLevel` | `info` | `error`, `warn`, `info` or `debug` (every connection close with its reason) |
 | `metrics` | off | `{"host": "127.0.0.1", "port": 9100}`: listener for Prometheus `GET /metrics`, `GET /swarms` and `GET /stats.json`; add `cert_file_name` + `key_file_name` for HTTPS and `username` + `password` for basic auth |
 | `websockets.compressOutgoingMinSize` | `1024` | with permessage-deflate, compress outgoing messages at least this long (0 = never, like the JS tracker) |

@@ -8,7 +8,7 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
-- `maxPendingConnections` (default 2048): connections still in their TLS / HTTP handshake are
+- `maxPendingConnections` (default 16384): connections still in their TLS / HTTP handshake are
   limited; at the limit a worker stops accepting until one finishes, so overload waits in the
   kernel's accept queue instead of growing memory. In production an overload on 2026-12-08 left
   ~120k connections in their handshake and the kernel killed the tracker (out of memory). New

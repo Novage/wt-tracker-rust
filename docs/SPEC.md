@@ -880,7 +880,7 @@ defaults (like the JS tracker). `wt_server::start(Config) -> Server` runs it in-
 | `maxBackpressure` (new) | 1 MiB | per-connection queued bytes; further messages to it are dropped (`wt_dropped_messages_total`) |
 | `indexHtml` (new) | `./index.html` if present | served at `GET /` |
 | `shutdownTimeout` (new) | 5 | seconds a graceful shutdown waits for connections to close (§13.6) |
-| `maxPendingConnections` (new) | 2048 | connections accepted but not yet upgraded (TLS handshake, HTTP head), for the whole server, split evenly over the workers (`ceil(n / workers)` each); a worker with its share in use does not accept until one finishes its handshake (§13.2); `0` = no limit |
+| `maxPendingConnections` (new) | 16384 | connections accepted but not yet upgraded (TLS handshake, HTTP head), for the whole server, split evenly over the workers (`ceil(n / workers)` each); a worker with its share in use does not accept until one finishes its handshake (§13.2); `0` = no limit |
 | `tlsReloadInterval` (removed) | — | an earlier file watcher; ignored with a startup warning (certificates reload on SIGHUP only) |
 | `logLevel` (new) | `info` | `error` / `warn` / `info` / `debug` (§13.8); unknown value → config error |
 | `metrics` (new) | — (off) | `{"host", "port", "cert_file_name", "key_file_name", "username", "password"}` (defaults `127.0.0.1`, 9100, none): listener for `GET /metrics`, `GET /swarms` and `GET /stats.json` (§13.7), accepted by worker 0; port 0 = any (`Server::metrics_addr`). `cert_file_name` + `key_file_name`: HTTPS (else plain HTTP); `username` + `password`: HTTP basic auth on every route (else none). Each pair must be set together, the username and password must not be empty and the username must not contain `:` → config error; basic auth without TLS → `config_warning` (§13.8) |
@@ -898,6 +898,10 @@ Unknown fields are ignored. Invalid config (wrong types, both origin lists, half
   share its places (an idle listener's accept loop holds one while it waits); the metrics
   listener is not limited. Production, 2026-12-08, before this: both cores at 98%, ~120k
   connections in their handshake at once, 5.1 GB tracker RSS + 0.85 GB socket memory, OOM kill.
+  Sizing: on production, ordinary load keeps ~1,100 places per worker in use, because clients
+  that fail the TLS handshake or never send a request head hold theirs up to the 10 s timeout;
+  a first default of 2048 (1,024 per worker) was always full and let each worker start only
+  ~200 handshakes per second (2026-12-09), so the default is 16384.
 - TCP (`TCP_NODELAY`) → optional TLS handshake → one HTTP/1.1 request head (≤ 8 KiB; TLS +
   head within 10 s). The 8 KiB bound is on plaintext: over TLS each read may take ciphertext up
   to one full record (`MAX_TLS_RECORD`, 5 + 16 KiB + 2 KiB) beyond what is pending, so a record
