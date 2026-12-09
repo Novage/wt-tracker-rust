@@ -25,6 +25,11 @@ pub struct Config {
     /// Per-connection queued outgoing bytes; further messages to that connection are dropped.
     #[serde(default = "default_max_backpressure")]
     pub max_backpressure: usize,
+    /// Connections accepted but not yet upgraded (TLS handshake, HTTP head), for the whole
+    /// server, split evenly over the workers: a worker with its share in use stops accepting
+    /// until a connection finishes its handshake (spec §13.2). 0 = no limit.
+    #[serde(default = "default_max_pending_connections")]
+    pub max_pending_connections: usize,
     /// `index.html` served at `/`. Default: `./index.html` if it exists.
     #[serde(default)]
     pub index_html: Option<PathBuf>,
@@ -149,6 +154,10 @@ fn default_shutdown_timeout() -> u64 {
 
 fn default_max_backpressure() -> usize {
     1 << 20
+}
+
+fn default_max_pending_connections() -> usize {
+    2048
 }
 fn default_host() -> String {
     "0.0.0.0".into()

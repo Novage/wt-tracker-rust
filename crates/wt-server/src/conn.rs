@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::spawn_local;
 use tokio::time::timeout;
 use wt_core::ConnId;
@@ -32,9 +33,11 @@ const LONG_ORIGIN_PREFIX: usize = 64;
 
 pub(crate) async fn accept_loop(me: Rc<Worker>, listener: usize, socket: TcpListener) {
     loop {
+        // No free place: the next connections wait in the kernel's accept queue.
+        let permit = me.pending_permit().await;
         match socket.accept().await {
             Ok((stream, peer)) => {
-                spawn_local(serve(me.clone(), listener, stream, peer));
+                spawn_local(serve(me.clone(), listener, stream, peer, permit));
             }
             Err(e) => accept_failed(&me.shared.listeners[listener].name, e).await,
         }
@@ -73,7 +76,15 @@ fn ended(me: &Worker, reason: CloseReason, peer: SocketAddr, opened: Instant) {
     );
 }
 
-async fn serve(me: Rc<Worker>, listener: usize, stream: TcpStream, peer: SocketAddr) {
+/// `permit`: this connection's place among the worker's pending connections, held until its
+/// request head is routed.
+async fn serve(
+    me: Rc<Worker>,
+    listener: usize,
+    stream: TcpStream,
+    peer: SocketAddr,
+    permit: Option<OwnedSemaphorePermit>,
+) {
     let opened = Instant::now();
     let _ = stream.set_nodelay(true);
     let info = &me.shared.listeners[listener];
@@ -101,7 +112,9 @@ async fn serve(me: Rc<Worker>, listener: usize, stream: TcpStream, peer: SocketA
     let Ok(Ok((head, rest))) = timeout(HANDSHAKE_TIMEOUT, io.read_head()).await else {
         return ended(&me, CloseReason::BadRequest, peer, opened);
     };
-    match route(&me, listener, &head).await {
+    let route = route(&me, listener, &head).await;
+    drop(permit);
+    match route {
         Route::Upgrade(response, deflate) => {
             if io.write_all(response.as_bytes()).await.is_err() {
                 return ended(&me, CloseReason::SocketError, peer, opened);

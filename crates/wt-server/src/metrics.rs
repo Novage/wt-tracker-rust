@@ -493,12 +493,19 @@ pub(crate) async fn render(me: &Rc<Worker>) -> String {
         |s| s.moved_in,
     );
     t.per_worker(
-        "wt_spilled_connections_total",
-        "counter",
-        "Connections the worker kept away from their content's saturated worker at their first \
-         announce (they stayed or moved to a less busy worker).",
+        "wt_pending_connections",
+        "gauge",
+        "Places of maxPendingConnections in use: connections accepted but not yet upgraded (TLS \
+         handshake, HTTP head), plus one per accept loop waiting for a connection.",
         &stats,
-        |s| s.spilled,
+        |s| s.pending,
+    );
+    t.per_worker(
+        "wt_accept_waits_total",
+        "counter",
+        "Times the worker stopped accepting because its share of maxPendingConnections was in use.",
+        &stats,
+        |s| s.accept_waits,
     );
     t.per_worker(
         "wt_expired_peers_total",

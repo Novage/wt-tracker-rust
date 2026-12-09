@@ -439,9 +439,7 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   binding is released at the expiry tick and can bind again. Moves are forced by a crowd of
   pinned idle connections (new content avoids the crowded worker), so they happen however the
   OS spreads accepts. `placement.rs` unit tests: claim / release semantics, 8 threads claiming
-  1000 hashes concurrently (one owner each), the placement choices (also a connection's home:
-  only a saturated owner is avoided; staying on a clearly less busy accepting worker; leaving a
-  saturated accepting owner for the less busy pick), busy averaging.
+  1000 hashes concurrently (one owner each), the placement choices, busy averaging.
 - WebSocket framing: `ws/codec.rs` unit tests (RFC 6455 example frame, every length boundary at
   every split point, protocol errors and close codes, fragment reassembly and misuse, unmasking)
   and a property test with tungstenite as the oracle: random messages (incl. the 125/126 and
@@ -525,7 +523,9 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   series checked on Linux); `/origins` (connections and announced per origin over 2 workers,
   `""` without `Origin`, a 616-byte origin shortened, `top=1` with `total`, `top=x` → 400, not
   on the public listener, closed connections no longer counted, `missing` empty) and a
-  connection moved at its first announce (4 workers, `content`) counted once. `tests/suite`: the
+  connection moved at its first announce (4 workers, `content`) counted once. `tests/suite`: a
+  WebSocket waits while two silent TCP clients hold both places of `maxPendingConnections: 2`
+  and is upgraded when one leaves (`wt_accept_waits_total` ≥ 1); the
   exact
   `/stats.json` keys, `?infoHash=` (unknown swarm, malformed → 400), `/metrics` only on its own
   listener, `wt_http_requests_total`; a partial seed announcing `"paused"` from its first
@@ -772,24 +772,28 @@ Strong: one 600k-membership state split across N shards by `swarm % N`. Weak: ev
   session cache covered ~2 s of handshakes, so reconnects rarely resumed; stateless session
   tickets (§13.2) now let them resume. Expected: up to ~20% less egress if browsers resume;
   to be measured in production.
-- **Placement, hot content (connections done, ADR-001; swarms open, research):** creation-time
-  balance cannot foresee popularity. In production one stream filled one worker while the other
-  had room: 2026-10-18 97% vs 45% busy at 216k peers; 2026-11-19 100% at 58k peers of that
-  worker (5.9k failed TLS handshakes per minute, 340k listen overflows); 2026-11-28/29 (live
-  football, 160k peers) a worker ≥ 80% busy up to 159 min a day, ~900k listen overflows a day.
-  Most of the work per message is per connection (TLS, framing, parsing ~80%), so new
-  connections now avoid a saturated owner (§13.3, `wt_spilled_connections_total`); connections
-  placed earlier stay, and the swarms of one content stay on one shard (its shard work, encoding
-  and the TLS handshakes of its own accepts remain there). First production peak after the
-  deploy (2026-12-03 00:00 UTC, 171k peers): connections spread, but the owner's inbox ran
-  through the spilled connections' requests without yielding: 18 `worker_not_responding`, 54.8k
-  failed TLS handshakes per minute (12–21k before), +20% CPU per peer. The inbox now yields
-  every 256 events and after every batch (§13.3); to be measured at the next peak. Splitting a
-  swarm over shards stays research, for when the owner's shard work itself is the limit. Swarm-creation races in a mass reconnect (after a restart)
+- **Placement, open (research):** creation-time balance cannot foresee popularity — a piece of
+  content that outgrows one core stays on it (only its new hashes spill); fixing that needs
+  moving live swarms or connections. Swarm-creation races in a mass reconnect (after a restart)
   can split a content until its swarms empty. Clients that put unrelated torrents on one socket
   (webtorrent / bittorrent-tracker) still cross workers. Accepts: on macOS all workers share
   one listening socket and one worker may accept most connections (they move afterwards, but
-  that worker does every TLS handshake).
+  that worker does every TLS handshake). **Tried and reverted (ADR-001, 2026-12-02 to
+  2026-12-09):** new connections of a saturated owner's content stayed on, or moved to, a less
+  busy worker and sent their requests to the owner's shard. In production the owner then
+  queued those requests in its inbox: `worker_not_responding` on the owner at every peak
+  (13 / 93 / 205 a day on 2026-12-05 / 06 / 08; none on 2026-11-28/29 with a worker at 99%),
+  54.8k failed TLS handshakes per minute in the first peak (12–21k before) and about +20% CPU
+  per peer; at the real peaks both workers were at 98% anyway, so there was no idle core to use.
+  On 2026-12-08 the server collapsed (overload protection below). Spreading the connections of
+  one content does not pay while the owner must still apply every request.
+- **Overload protection (done, §13.2):** on 2026-12-08 at a match start (19:45–20:13 UTC) both
+  cores reached 98%; TLS handshakes failed and were retried, so TCP connections grew to 248k
+  for 127k WebSockets (~120k in their handshake), tracker RSS 3.0 → 5.1 GB, kernel socket
+  memory 0.15 → 0.85 GB, free memory 7.6 → 0.5 GB, and the kernel's OOM killer killed the
+  tracker. Accepts are now limited by `maxPendingConnections`, so overload waits in the
+  kernel's accept queue instead of in memory. Still open: the CPU limit itself (cheaper TLS
+  handshakes, fewer compressed messages).
 - **WebSocket library comparison (M1, done):** fastwebsockets and sockudo-ws both kept
   per-connection buffers sized to the largest frame: 63–92 KiB (fastwebsockets) and 113–193 KiB
   (sockudo-ws: 64 KiB read + 16 KiB write buffer per connection) per connection vs JS 18–36 KiB,
@@ -876,6 +880,7 @@ defaults (like the JS tracker). `wt_server::start(Config) -> Server` runs it in-
 | `maxBackpressure` (new) | 1 MiB | per-connection queued bytes; further messages to it are dropped (`wt_dropped_messages_total`) |
 | `indexHtml` (new) | `./index.html` if present | served at `GET /` |
 | `shutdownTimeout` (new) | 5 | seconds a graceful shutdown waits for connections to close (§13.6) |
+| `maxPendingConnections` (new) | 2048 | connections accepted but not yet upgraded (TLS handshake, HTTP head), for the whole server, split evenly over the workers (`ceil(n / workers)` each); a worker with its share in use does not accept until one finishes its handshake (§13.2); `0` = no limit |
 | `tlsReloadInterval` (removed) | — | an earlier file watcher; ignored with a startup warning (certificates reload on SIGHUP only) |
 | `logLevel` (new) | `info` | `error` / `warn` / `info` / `debug` (§13.8); unknown value → config error |
 | `metrics` (new) | — (off) | `{"host", "port", "cert_file_name", "key_file_name", "username", "password"}` (defaults `127.0.0.1`, 9100, none): listener for `GET /metrics`, `GET /swarms` and `GET /stats.json` (§13.7), accepted by worker 0; port 0 = any (`Server::metrics_addr`). `cert_file_name` + `key_file_name`: HTTPS (else plain HTTP); `username` + `password`: HTTP basic auth on every route (else none). Each pair must be set together, the username and password must not be empty and the username must not contain `:` → config error; basic auth without TLS → `config_warning` (§13.8) |
@@ -885,6 +890,14 @@ Unknown fields are ignored. Invalid config (wrong types, both origin lists, half
 
 ### 13.2 Connections and HTTP
 
+- **Pending limit:** a worker accepts a TCP connection only with a free place of its share of
+  `maxPendingConnections` (a tokio `Semaphore`; the accept loop waits for a place *before*
+  `accept()`, so further connections wait in the kernel's accept queue, `listen(4096)`, and
+  beyond it clients retry). The place is held until the request head is routed (upgrade,
+  HTTP response, denial) or the connection fails or times out. All of a worker's listeners
+  share its places (an idle listener's accept loop holds one while it waits); the metrics
+  listener is not limited. Production, 2026-12-08, before this: both cores at 98%, ~120k
+  connections in their handshake at once, 5.1 GB tracker RSS + 0.85 GB socket memory, OOM kill.
 - TCP (`TCP_NODELAY`) → optional TLS handshake → one HTTP/1.1 request head (≤ 8 KiB; TLS +
   head within 10 s). The 8 KiB bound is on plaintext: over TLS each read may take ciphertext up
   to one full record (`MAX_TLS_RECORD`, 5 + 16 KiB + 2 KiB) beyond what is pending, so a record
@@ -1001,19 +1014,10 @@ Unknown fields are ignored. Invalid config (wrong types, both origin lists, half
   - **new hash of a placed connection** (audio, a new quality): the connection's worker, unless
     it is ≥ 80% busy and the less busy pick is at least 20 points less busy (spill; splits the
     content, so only when the worker is saturated).
-  - **home of a connection at its first announce** (ADR-001, `for_connection`): the owner `o` of
-    the announced info_hash (existing or just placed), unless `o` is ≥ 80% busy. Then: the
-    accepting worker, if it is not `o` and at least 20 points less busy than `o`; else the less
-    busy of the two picks, if at least 20 points less busy than `o`; else `o`. A connection whose
-    home is not `o` does its TLS, framing and parsing there and sends its requests to `o`'s
-    shard (remote path, below); counted in `wt_spilled_connections_total`. The swarms stay on
-    `o`'s shard.
 - **Moving at the first message** (`content`): a connection's first message decides. An
-  announce whose home (above: the owner of `h`, or a less busy worker when the owner is
-  saturated) is another worker → nothing is applied, the connection is detached (§13.2) with
-  that message and sent to its home (`Adopt` event). The home registers a new `ConnId` (as
-  placed), handles the message (on its shard, or sent to the owner's), then resumes the
-  connection (input that
+  announce whose `h` is owned by (or newly placed on) another worker → nothing is applied, the
+  connection is detached (§13.2) with that message and sent to the owner (`Adopt` event). The
+  owner registers a new `ConnId`, applies the message, then resumes the connection (input that
   arrived with it is processed after it, in order). The old slot is freed without a disconnect:
   no shard holds the old id. Any other first message (scrape, stop, answer, a local announce)
   keeps the connection on its accepting worker. After its first message a connection never
@@ -1026,11 +1030,6 @@ Unknown fields are ignored. Invalid config (wrong types, both origin lists, half
   - a stop whose ids cannot match → nothing; an answer whose `info_hash` cannot be a key → the
     local shard, which drops it (§5.3);
   - scrape of several hashes → gathered (§13.4); without `info_hash` → nothing (§8).
-- A worker's inbox (events from other workers) handles at most 256 events (`INBOX_CHUNK`) before
-  it dispatches their output and yields to the worker's other tasks, and it yields after every
-  batch too: a busy owner's inbox, full of requests of spilled connections, must not keep its
-  own connections, accepts and TLS handshakes waiting (production, 2026-12-03 00:00 UTC, before
-  this: 18 `worker_not_responding` and 54.8k failed TLS handshakes per minute on the owner).
 - The owning shard's output is encoded once per batch (`Encoder::take`): each message is a slice
   of one buffer, delivered to its connection's queue (local) or batched per destination worker
   (one channel send per destination per scheduler tick).
@@ -1165,7 +1164,8 @@ the hot path) and gathered as in §13.4. Families:
 | `wt_deflate_bytes_total`, `wt_inflate_bytes_total` | counter | worker, `stage` | `before`, `after` compression / inflating |
 | `wt_routed_requests_total` | counter | worker, `target` | `local` / `remote`: requests of the worker's connections applied to its own shard / sent to another (scrape gathers not counted) |
 | `wt_moved_connections_total` | counter | worker | connections that moved to the worker (§13.3) |
-| `wt_spilled_connections_total` | counter | worker | connections the worker kept away from their content's saturated worker at their first announce: they stayed or moved to a less busy worker (§13.3, ADR-001) |
+| `wt_pending_connections` | gauge | worker | places of `maxPendingConnections` in use: connections accepted but not yet upgraded, plus one for each accept loop waiting in `accept()` (so ≥ 1 per listener when idle; 0 without a limit; §13.2) |
+| `wt_accept_waits_total` | counter | worker | times the worker stopped accepting because its share of `maxPendingConnections` was in use (§13.2) |
 | `wt_expired_peers_total` | counter | worker | peers removed by expiry |
 | `wt_dropped_messages_total` | counter | – | messages dropped by `maxBackpressure` |
 | `wt_directory_entries` | gauge | – | info_hashes bound in the directory (`content`) |

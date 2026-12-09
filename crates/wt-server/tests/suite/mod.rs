@@ -454,3 +454,26 @@ async fn backpressure_drops_messages_for_a_client_that_does_not_read() {
             .starts_with(r#"{"action":"scrape""#)
     );
 }
+
+/// Connections still in their handshake are limited (`maxPendingConnections`, spec §13.2): with
+/// both places held by clients that never send a request, a WebSocket waits in the kernel's
+/// accept queue until one of them leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_in_their_handshake_are_limited() {
+    let server = start(
+        r#"{"servers":[{"server":{"host":"127.0.0.1","port":0}}],"workers":1,"maxPendingConnections":2}"#,
+    );
+    let addr = server.local_addrs()[0];
+    let first = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _second = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let url = url(&server);
+    let waiting = tokio::spawn(async move { tokio_tungstenite::connect_async(url).await.is_ok() });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !waiting.is_finished(),
+        "upgraded while both places were in use"
+    );
+    drop(first);
+    assert!(tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap());
+    assert!(metrics(&server).await.sum("wt_accept_waits_total", &[]) >= 1);
+}

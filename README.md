@@ -14,9 +14,7 @@ A multi-core [WebTorrent](https://webtorrent.io/) tracker in Rust: a port of
   [`monitoring/`](monitoring/README.md) (free with Grafana Cloud).
 - **Multi-core without cross-thread traffic:** one tracker shard per core. The swarms of one piece
   of content (video, audio, every quality) share a shard, and a connection moves to that shard at
-  its first announce, so its requests are handled on one core. When that core is saturated (a
-  very popular stream), new connections stay on a less busy core and only send their requests
-  to the stream's shard.
+  its first announce, so its requests are handled on one core.
 - **Own WebSocket implementation:** RFC 6455 framing that reads every connection into one buffer
   per worker thread, as uWebSockets does. TLS (rustls) works on the same buffers, and
   permessage-deflate is negotiated like the JS tracker's default. It passes all 517 cases of the
@@ -101,6 +99,7 @@ Settings this server adds (all optional):
 | `maxBackpressure` | 1 MiB | queued outgoing bytes per connection before messages to it are dropped |
 | `indexHtml` | `./index.html` if present | page served at `GET /` |
 | `shutdownTimeout` | `5` | seconds to wait for connections to close on SIGTERM / SIGINT |
+| `maxPendingConnections` | `2048` | connections still in their TLS / HTTP handshake, for the whole server; at the limit a worker stops accepting until one finishes, so overload waits in the kernel queue instead of in memory (0 = no limit) |
 | `logLevel` | `info` | `error`, `warn`, `info` or `debug` (every connection close with its reason) |
 | `metrics` | off | `{"host": "127.0.0.1", "port": 9100}`: listener for Prometheus `GET /metrics`, `GET /swarms` and `GET /stats.json`; add `cert_file_name` + `key_file_name` for HTTPS and `username` + `password` for basic auth |
 | `websockets.compressOutgoingMinSize` | `1024` | with permessage-deflate, compress outgoing messages at least this long (0 = never, like the JS tracker) |

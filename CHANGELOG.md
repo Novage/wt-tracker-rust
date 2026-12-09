@@ -8,6 +8,11 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- `maxPendingConnections` (default 2048): connections still in their TLS / HTTP handshake are
+  limited; at the limit a worker stops accepting until one finishes, so overload waits in the
+  kernel's accept queue instead of growing memory. In production an overload on 2026-12-08 left
+  ~120k connections in their handshake and the kernel killed the tracker (out of memory). New
+  metrics `wt_pending_connections` and `wt_accept_waits_total`.
 - Tracker logic (`wt-core`): peers, swarms, offer routing; one connection may carry several
   peer_ids in several swarms; offer selection strategies `sample` (default), `window` and
   `round_robin`. Benchmarks against identical JS benchmarks.
@@ -77,11 +82,6 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
-- Content placement: when the worker of a very popular stream is saturated (≥ 80% busy), its new
-  connections stay on, or move to, a clearly less busy worker, which does their TLS, framing and
-  parsing and sends their requests to the stream's shard (ADR-001). In production one live
-  stream kept one core at 100% while the other had room. New metric
-  `wt_spilled_connections_total`.
 - The `rejected_message` log line also has the connection's `origin`, and for an unknown
   announce event the value it had (`event_value`), to see which client sends it.
 - `"event":"paused"` (BEP 21 partial seed, sent by libtorrent and Transmission on every announce
@@ -111,10 +111,6 @@ All notable changes to this project are listed here. The format follows
 
 ### Fixed
 
-- A worker's inbox (requests from other workers) could keep its connections waiting for more
-  than a second: it went through batch after batch without yielding. With spilled connections
-  (ADR-001) the owner of a big stream stalled (production: 18 `worker_not_responding`, 54.8k
-  failed TLS handshakes per minute). It now yields every 256 events and after every batch.
 - One message without `info_hash` (`{"action":"scrape"}`) made a worker stop for seconds and,
   after it, grow its memory by gigabytes (production: 3.2 → 6.9 GiB on 2026-10-24). A scrape
   without `info_hash` now gets no reply (as aquatic_ws; the JS tracker replies with every swarm),

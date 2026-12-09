@@ -45,6 +45,8 @@ pub(crate) struct Shared {
     pub workers: usize,
     pub settings: wt_core::Settings,
     pub max_backpressure: usize,
+    /// Each worker's share of `maxPendingConnections` (0 = no limit).
+    pub max_pending: usize,
     pub access: AccessConfig,
     pub index_html: Option<Bytes>,
     pub listeners: Vec<ListenerInfo>,
@@ -275,6 +277,10 @@ pub fn start(config: Config) -> Result<Server, String> {
         workers,
         settings: config.tracker_settings()?,
         max_backpressure: config.max_backpressure,
+        max_pending: match config.max_pending_connections {
+            0 => 0,
+            total => total.div_ceil(workers),
+        },
         access: config.websockets_access.clone(),
         index_html,
         listeners,

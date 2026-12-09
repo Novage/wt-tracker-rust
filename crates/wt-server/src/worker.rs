@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use slab::Slab;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{LocalSet, spawn_local};
 use wt_core::{ConnId, Key, Outbox, Shard};
 use wt_proto::{Batch, Count, Encoder, Message, OwnedMessage, ProtoError};
@@ -80,8 +80,10 @@ pub(crate) struct ShardStats {
     pub remote_requests: u64,
     /// Connections that moved to this worker.
     pub moved_in: u64,
-    /// Connections this worker kept away from their content's saturated worker (ADR-001).
-    pub spilled: u64,
+    /// Connections in their handshake (counted against `maxPendingConnections`), and how often
+    /// the accept loop waited for a free place.
+    pub pending: u64,
+    pub accept_waits: u64,
     /// Messages this shard produced, per kind (JSON bytes before framing and compression).
     pub sent: wt_proto::Counters,
     /// Messages received from this worker's connections, per kind.
@@ -104,9 +106,6 @@ pub(crate) type TopSwarms = (Vec<(Vec<u8>, u32)>, usize);
 /// One worker's open connections per `Origin`: `(origin, connections, announced)`, for
 /// `/origins` (spec §13.7). `announced`: connections that announced at least once.
 pub(crate) type OriginCounts = Vec<(Box<str>, u32, u32)>;
-
-/// Events from other workers handled before the inbox yields to the worker's other tasks.
-const INBOX_CHUNK: usize = 256;
 
 /// How long a stats gather waits for each other worker.
 const STATS_TIMEOUT: Duration = Duration::from_secs(1);
@@ -212,7 +211,10 @@ pub(crate) struct Worker {
     local_requests: Cell<u64>,
     remote_requests: Cell<u64>,
     moved_in: Cell<u64>,
-    spilled: Cell<u64>,
+    /// The worker's share of `maxPendingConnections` (`None`: no limit), and how often the
+    /// accept loop found it all in use.
+    pending: Option<Arc<Semaphore>>,
+    accept_waits: Cell<u64>,
     received: Cell<Received>,
     closed: Counts<{ CloseReason::COUNT }>,
     rejected: Counts<{ RejectReason::COUNT }>,
@@ -223,6 +225,8 @@ pub(crate) struct Worker {
 impl Worker {
     fn new(id: usize, shared: Arc<Shared>, seed: u64) -> Self {
         let workers = shared.workers;
+        let pending =
+            (shared.max_pending > 0).then(|| Arc::new(Semaphore::new(shared.max_pending)));
         Self {
             id,
             shard: RefCell::new(Shard::new(shared.settings, seed)),
@@ -238,13 +242,24 @@ impl Worker {
             local_requests: Cell::new(0),
             remote_requests: Cell::new(0),
             moved_in: Cell::new(0),
-            spilled: Cell::new(0),
+            pending,
+            accept_waits: Cell::new(0),
             received: Cell::new(Received::default()),
             closed: Counts::default(),
             rejected: Counts::default(),
             http: Counts::default(),
             expired: Cell::new(0),
         }
+    }
+
+    /// A place for one more connection in its handshake (spec §13.2): waits while the worker's
+    /// share of `maxPendingConnections` is in use. `None` when there is no limit.
+    pub async fn pending_permit(&self) -> Option<OwnedSemaphorePermit> {
+        let pending = self.pending.as_ref()?;
+        if pending.available_permits() == 0 {
+            self.accept_waits.set(self.accept_waits.get() + 1);
+        }
+        pending.clone().acquire_owned().await.ok()
     }
 
     /// Counts a connection that ended (or was refused before the upgrade).
@@ -337,14 +352,6 @@ impl Worker {
             placement::for_new_hash(&loads, self.id, pick)
         };
         directory.claim(key, choice)
-    }
-
-    /// The worker for a connection whose first announce is for content of `owner`: `owner`,
-    /// unless it is saturated (spec §13.3).
-    fn connection_home(&self, owner: usize) -> usize {
-        let loads = self.shared.loads.snapshot();
-        let pick = placement::pick_two(&mut self.rng.borrow_mut(), self.shared.workers);
-        placement::for_connection(&loads, owner, self.id, pick)
     }
 
     /// Bind before create: an announce from another worker for a swarm this shard does not
@@ -617,14 +624,8 @@ impl Worker {
         match message.route_info_hash() {
             Some(info_hash) if matches!(message, Message::Announce { .. }) => {
                 let shard = self.announce_shard(info_hash.as_bytes(), first);
-                if first && !self.hashed() {
-                    let home = self.connection_home(shard);
-                    if home != shard {
-                        self.spilled.set(self.spilled.get() + 1);
-                    }
-                    if home != self.id {
-                        return Ok(Routed::Move(home));
-                    }
+                if first && shard != self.id && !self.hashed() {
+                    return Ok(Routed::Move(shard));
                 }
                 let mut conns = self.conns.borrow_mut();
                 if let Some(entry) = conns.get_mut(conn_slot(conn)) {
@@ -719,72 +720,63 @@ impl Worker {
     /// Events from other workers, a batch at a time; outgoing messages dispatched once per batch.
     async fn inbox(self: Rc<Self>, mut rx: mpsc::UnboundedReceiver<Vec<Event>>) {
         while let Some(events) = rx.recv().await {
-            let mut events = events.into_iter();
-            loop {
-                let mut rejected = Vec::new();
-                {
-                    let mut shard = self.shard.borrow_mut();
-                    let mut encoder = self.encoder.borrow_mut();
-                    let now = self.now();
-                    for event in events.by_ref().take(INBOX_CHUNK) {
-                        match event {
-                            Event::Request { conn, message } => {
-                                let misrouted = self.misrouted(&shard, &message.message());
-                                if let Some(owner) = misrouted {
-                                    // Rare: the binding changed while the request was in flight.
-                                    self.push_remote(owner, Event::Request { conn, message });
-                                    self.track(conn, owner);
-                                    continue;
-                                }
-                                if let Err(e) = wt_proto::apply(
-                                    &mut shard,
-                                    now,
-                                    conn,
-                                    &message.message(),
-                                    &mut encoder,
-                                ) {
-                                    self.reject(&e, conn, None);
-                                    rejected.push(conn);
-                                }
+            let mut rejected = Vec::new();
+            {
+                let mut shard = self.shard.borrow_mut();
+                let mut encoder = self.encoder.borrow_mut();
+                let now = self.now();
+                for event in events {
+                    match event {
+                        Event::Request { conn, message } => {
+                            let misrouted = self.misrouted(&shard, &message.message());
+                            if let Some(owner) = misrouted {
+                                // Rare: the binding changed while the request was in flight.
+                                self.push_remote(owner, Event::Request { conn, message });
+                                self.track(conn, owner);
+                                continue;
                             }
-                            Event::Disconnect { conn } => shard.disconnect(conn, &mut *encoder),
-                            Event::Deliver { conn, message } => {
-                                self.deliver_local(conn, Out::Text(message))
+                            if let Err(e) = wt_proto::apply(
+                                &mut shard,
+                                now,
+                                conn,
+                                &message.message(),
+                                &mut encoder,
+                            ) {
+                                self.reject(&e, conn, None);
+                                rejected.push(conn);
                             }
-                            Event::Close { conn } => rejected.push(conn),
-                            Event::Scrape { info_hashes, reply } => {
-                                let _ = reply.send(scrape_entries(&shard, &info_hashes));
-                            }
-                            Event::Stats { reply } => {
-                                let _ = reply.send(self.shard_stats(&shard, encoder.counters()));
-                            }
-                            Event::Swarm { info_hash, reply } => {
-                                let _ = reply.send(shard.swarm_stats(&info_hash).map(|s| s.peers));
-                            }
-                            Event::Swarms { top, reply } => {
-                                let _ = reply.send(top_swarms(&shard, top));
-                            }
-                            Event::Origins { reply } => {
-                                let _ = reply.send(self.origin_counts());
-                            }
-                            Event::Adopt(adopt) => {
-                                spawn_local(conn::adopted(self.clone(), *adopt));
-                            }
-                            Event::Track { conn, shard } => self.track(conn, shard),
                         }
+                        Event::Disconnect { conn } => shard.disconnect(conn, &mut *encoder),
+                        Event::Deliver { conn, message } => {
+                            self.deliver_local(conn, Out::Text(message))
+                        }
+                        Event::Close { conn } => rejected.push(conn),
+                        Event::Scrape { info_hashes, reply } => {
+                            let _ = reply.send(scrape_entries(&shard, &info_hashes));
+                        }
+                        Event::Stats { reply } => {
+                            let _ = reply.send(self.shard_stats(&shard, encoder.counters()));
+                        }
+                        Event::Swarm { info_hash, reply } => {
+                            let _ = reply.send(shard.swarm_stats(&info_hash).map(|s| s.peers));
+                        }
+                        Event::Swarms { top, reply } => {
+                            let _ = reply.send(top_swarms(&shard, top));
+                        }
+                        Event::Origins { reply } => {
+                            let _ = reply.send(self.origin_counts());
+                        }
+                        Event::Adopt(adopt) => {
+                            spawn_local(conn::adopted(self.clone(), *adopt));
+                        }
+                        Event::Track { conn, shard } => self.track(conn, shard),
                     }
                 }
-                let batch = self.encoder.borrow_mut().take();
-                self.dispatch(batch);
-                for conn in rejected {
-                    self.close_rejected(conn);
-                }
-                // The worker's connections run between chunks and between batches: a busy
-                // owner's inbox (requests of spilled connections) must not stall them.
-                tokio::task::yield_now().await;
-                if events.as_slice().is_empty() {
-                    break;
-                }
+            }
+            let batch = self.encoder.borrow_mut().take();
+            self.dispatch(batch);
+            for conn in rejected {
+                self.close_rejected(conn);
             }
         }
     }
@@ -864,7 +856,10 @@ impl Worker {
             local_requests: self.local_requests.get(),
             remote_requests: self.remote_requests.get(),
             moved_in: self.moved_in.get(),
-            spilled: self.spilled.get(),
+            pending: self.pending.as_ref().map_or(0, |p| {
+                (self.shared.max_pending - p.available_permits()) as u64
+            }),
+            accept_waits: self.accept_waits.get(),
             sent,
             received: self.received.get(),
             io: io_counters(),
