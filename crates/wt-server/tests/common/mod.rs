@@ -395,7 +395,7 @@ pub type Tls = rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream
 pub fn tls_client(roots: &rustls::RootCertStore) -> std::sync::Arc<rustls::ClientConfig> {
     std::sync::Arc::new(
         rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

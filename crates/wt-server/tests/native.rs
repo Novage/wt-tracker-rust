@@ -61,15 +61,7 @@ async fn large_message_over_tls_spans_records() {
     use rustls;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let client = std::sync::Arc::new(
-        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    );
+    let client = tls_client(&roots);
     let url = format!("wss://localhost:{}/", server.local_addrs()[0].port());
     let connect = || {
         tokio_tungstenite::connect_async_tls_with_config(
@@ -130,18 +122,9 @@ async fn tls_request_in_the_same_flight_as_finished() {
     let response = tokio::task::spawn_blocking(move || {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let mut conn = rustls::ClientConnection::new(
-            std::sync::Arc::new(config),
-            "localhost".try_into().unwrap(),
-        )
-        .unwrap();
+        let mut conn =
+            rustls::ClientConnection::new(tls_client(&roots), "localhost".try_into().unwrap())
+                .unwrap();
         // Queued now, sent by rustls right after the client Finished.
         conn.writer().write_all(HANDSHAKE.as_bytes()).unwrap();
         let mut tcp = std::net::TcpStream::connect(addr).unwrap();

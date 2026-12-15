@@ -398,21 +398,13 @@ async fn wss_with_rustls() {
     use rustls;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = tls_client(&roots);
     let url = format!("wss://localhost:{}/", server.local_addrs()[0].port());
     let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
         url,
         None,
         false,
-        Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
-            client,
-        ))),
+        Some(tokio_tungstenite::Connector::Rustls(client)),
     )
     .await
     .expect("wss connect");

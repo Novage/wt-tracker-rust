@@ -505,7 +505,8 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   every reload) and B kept; the fixed files then load, and the same files again are
   unchanged; `wt_tls_reloads_total` (ok and error) and `wt_tls_certificate_expiry_seconds`.
   Unit tests (`tls.rs`): `notAfter` from UTCTime and GeneralizedTime; a swap, an unchanged
-  reload, a rejected key reported on each reload, the counters. `logging.rs`: civil dates both
+  reload, a rejected key reported on each reload, the counters; a client that prefers
+  X25519MLKEM768 gets X25519. `logging.rs`: civil dates both
   ways.
 - `tests/observability.rs` (§13.7): `/swarms` (top 3 of 6 swarms over 4 shards by peers,
   `total`, `missing` empty, `top=0` / default = all, `top=x` → 400, not on the public listener,
@@ -793,7 +794,11 @@ Strong: one 600k-membership state split across N shards by `swarm % N`. Weak: ev
   memory 0.15 → 0.85 GB, free memory 7.6 → 0.5 GB, and the kernel's OOM killer killed the
   tracker. Accepts are now limited by `maxPendingConnections`, so overload waits in the
   kernel's accept queue instead of in memory. Still open: the CPU limit itself (cheaper TLS
-  handshakes, fewer compressed messages).
+  handshakes: next item; fewer compressed messages).
+- **Cheaper TLS handshakes (done, §13.2, deployed 2026-12-14):** in the production profile
+  (2026-12-02, 67k peers) TLS handshake crypto was ~10% of CPU, mostly ring's generic X25519.
+  TLS now uses aws-lc-rs (assembly X25519 and P-256 on aarch64), with the same key exchange
+  groups. To measure: CPU per 100k peers at the next match peaks (0.87–1.15 cores before).
 - **WebSocket library comparison (M1, done):** fastwebsockets and sockudo-ws both kept
   per-connection buffers sized to the largest frame: 63–92 KiB (fastwebsockets) and 113–193 KiB
   (sockudo-ws: 64 KiB read + 16 KiB write buffer per connection) per connection vs JS 18–36 KiB,
@@ -863,7 +868,7 @@ defaults (like the JS tracker). `wt_server::start(Config) -> Server` runs it in-
 | Field | Default | Notes |
 |---|---|---|
 | `servers[].server.host` / `.port` | `0.0.0.0` / `8000` | one listener per item; port 0 = any (`Server::local_addrs`) |
-| `servers[].server.key_file_name` + `cert_file_name` | — | PEM; both set → wss:// (rustls, ring, TLS 1.2 + 1.3, ALPN `http/1.1`, session tickets) |
+| `servers[].server.key_file_name` + `cert_file_name` | — | PEM; both set → wss:// (rustls, aws-lc-rs, TLS 1.2 + 1.3, key exchange X25519 / P-256 / P-384, ALPN `http/1.1`, session tickets) |
 | `servers[].server.passphrase`, `dh_params_file_name`, `ca_file_name`, `ssl_ciphers`, `ssl_prefer_low_memory_usage` | — | accepted, **ignored with a startup warning** |
 | `servers[].websockets.path` | `/*` | `/*` any path, `/a/*` prefix, else exact (query ignored) |
 | `servers[].websockets.maxPayloadLength` | 65536 | larger message → close |
@@ -927,11 +932,16 @@ Unknown fields are ignored. Invalid config (wrong types, both origin lists, half
   - **TLS** (wss) uses rustls' unbuffered API on the same shared buffers (TLS ciphertext in, a
     shared plaintext / ciphertext scratch out); a connection keeps an incomplete TLS record and
     unsent ciphertext only while they exist. The HTTP request head is read through it.
-    **Session resumption:** stateless session tickets (rustls `Ticketer`: AEAD ticket keys
-    rotated every 6 h, shared by all workers, no server-side session state; one ticket per
-    handshake, `send_tls13_tickets = 1`). A reconnecting client resumes without the certificate
-    exchange (~3.5 KB less sent per reconnect with a Let's Encrypt ECDSA chain, no signature).
-    Tickets do not survive a restart (new keys).
+    **Session resumption:** stateless session tickets (rustls aws-lc-rs `Ticketer`: RFC 5077
+    AES-256-CBC + HMAC-SHA256, ~20–36 B longer than ring's AEAD tickets; keys rotated every 6 h,
+    shared by all workers, no server-side session state; one ticket per handshake,
+    `send_tls13_tickets = 1`). A reconnecting client resumes without the certificate exchange
+    (~3.5 KB less sent per reconnect with a Let's Encrypt ECDSA chain, no signature). Tickets do
+    not survive a restart (new keys).
+    **Crypto:** aws-lc-rs (`tls::provider()`), its default cipher suites and signature
+    algorithms; key exchange groups X25519, P-256, P-384 in this order, as with ring. The
+    post-quantum hybrid X25519MLKEM768 is not offered (the server would send ~1.1 KB more and do
+    ML-KEM in every full handshake), so a client that prefers it (Chrome) gets X25519 (tested).
     **Certificate reload without a restart:** rustls takes the certificate from a resolver
     (`tls::CertStore`, `ResolvesServerCert`) on every full handshake, so the `ServerConfig` and
     its ticket keys stay and tickets issued before a reload still resume. A reload reads both

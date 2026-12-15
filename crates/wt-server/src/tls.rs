@@ -7,6 +7,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
 use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -134,7 +136,7 @@ fn load(cert_file: &Path, key_file: &Path) -> Result<Served, String> {
     let key = PrivateKeyDer::from_pem_file(key_file)
         .map_err(|e| format!("{}: {e}", key_file.display()))?;
     let not_after = not_after(&certs[0]);
-    let key = CertifiedKey::from_der(certs, key, &rustls::crypto::ring::default_provider())
+    let key = CertifiedKey::from_der(certs, key, &provider())
         .map_err(|e| format!("TLS certificate/key: {e}"))?;
     Ok(Served {
         key: Arc::new(key),
@@ -142,20 +144,30 @@ fn load(cert_file: &Path, key_file: &Path) -> Result<Served, String> {
     })
 }
 
+/// The crypto of every wss:// listener: aws-lc-rs (spec §13.2), whose assembly X25519 and
+/// ECDSA make a full handshake cheaper than with ring. Key exchange groups X25519, P-256 and
+/// P-384 only: with the post-quantum hybrid X25519MLKEM768 of aws-lc-rs' defaults, the server
+/// would send ~1.1 KB more and do ML-KEM in every full handshake with Chrome or Firefox.
+fn provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: vec![X25519, SECP256R1, SECP384R1],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
 /// rustls server config serving the store's certificate.
 fn server_config(store: Arc<CertStore>) -> Result<Arc<ServerConfig>, String> {
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_no_client_auth()
-            .with_cert_resolver(store);
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(store);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     // Session resumption with stateless tickets (spec §13.2): a reconnecting client resumes its
     // session without the certificate exchange (~3.5 KB less egress per reconnect, no signature).
     // Ticket keys rotate every 6 h; tickets work on every worker and need no server memory. One
     // ticket per handshake: a client uses one per reconnect and gets a new one each time.
-    config.ticketer = rustls::crypto::ring::Ticketer::new().map_err(|e| e.to_string())?;
+    config.ticketer = aws_lc_rs::Ticketer::new().map_err(|e| e.to_string())?;
     config.send_tls13_tickets = 1;
     Ok(Arc::new(config))
 }
@@ -384,5 +396,43 @@ mod tests {
         }
         assert_eq!(served(&store), *b.der());
         assert_eq!(counts(&store), (1, 2));
+    }
+
+    #[test]
+    fn handshake_uses_x25519_also_when_the_client_prefers_post_quantum() {
+        let files = Files::new("kx");
+        let (c, k) = cert((2051, 6, 30));
+        files.cert(&c);
+        files.key(&k);
+        let tls = Tls::open(&files.cert, &files.key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(c.der().clone()).unwrap();
+        // Like Chrome: X25519MLKEM768 first, with an X25519 key share too.
+        let client_provider = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768, X25519],
+            ..aws_lc_rs::default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut server = rustls::ServerConnection::new(tls.config).unwrap();
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            client.write_tls(&mut buf).unwrap();
+            server.read_tls(&mut &buf[..]).unwrap();
+            server.process_new_packets().unwrap();
+            buf.clear();
+            server.write_tls(&mut buf).unwrap();
+            client.read_tls(&mut &buf[..]).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let group = server.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group, rustls::NamedGroup::X25519);
     }
 }

@@ -82,6 +82,12 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- TLS uses aws-lc-rs instead of ring, for cheaper full handshakes (ring's generic X25519 was
+  ~10% of production CPU). Key exchange groups stay X25519, P-256, P-384; the post-quantum
+  hybrid X25519MLKEM768 is not offered, so the server does not send ~1.1 KB more per full
+  handshake. Session tickets use AES-256-CBC + HMAC-SHA256 (RFC 5077) instead of
+  ChaCha20-Poly1305 (~20–36 B longer). Building needs a C compiler on Linux and macOS (x86_64,
+  aarch64); other targets can also need CMake (and NASM on Windows x86).
 - The `rejected_message` log line also has the connection's `origin`, and for an unknown
   announce event the value it had (`event_value`), to see which client sends it.
 - `"event":"paused"` (BEP 21 partial seed, sent by libtorrent and Transmission on every announce

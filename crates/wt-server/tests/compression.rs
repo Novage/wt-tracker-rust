@@ -6,7 +6,6 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
@@ -292,17 +291,9 @@ async fn compression_over_tls() {
     blocking(move || {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
-        let config = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-        );
         let session =
-            rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+            rustls::ClientConnection::new(tls_client(&roots), "localhost".try_into().unwrap())
+                .unwrap();
         let mut c = Client::open(rustls::StreamOwned::new(session, tcp(addr)), Some(OFFER));
         assert_eq!(c.extension.as_deref(), Some(AGREED));
         // A 40 KB message, compressed, in 4 fragments.

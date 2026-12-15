@@ -259,15 +259,7 @@ async fn moving_wss_connections_keep_their_tls_session() {
     ));
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let client = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    );
+    let client = tls_client(&roots);
     let url = format!("wss://localhost:{}/", server.local_addrs()[1].port());
     let crowd = crowd(&server).await;
     const H: &str = "htls0000000000000001";
