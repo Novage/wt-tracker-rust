@@ -438,7 +438,8 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   afterwards); 50 concurrent first announces of new content bind one shard; an emptied swarm's
   binding is released at the expiry tick and can bind again. Moves are forced by a crowd of
   pinned idle connections (new content avoids the crowded worker), so they happen however the
-  OS spreads accepts. `placement.rs` unit tests: claim / release semantics, 8 threads claiming
+  OS spreads accepts. The wss test's crowd is on another listener, so it uses `reusePort` (on
+  Linux the kernel spreads its connections over the workers). `placement.rs` unit tests: claim / release semantics, 8 threads claiming
   1000 hashes concurrently (one owner each), the placement choices, busy averaging.
 - WebSocket framing: `ws/codec.rs` unit tests (RFC 6455 example frame, every length boundary at
   every split point, protocol errors and close codes, fragment reassembly and misuse, unmasking)

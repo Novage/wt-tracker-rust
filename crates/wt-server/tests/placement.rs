@@ -252,8 +252,10 @@ async fn moving_wss_connections_keep_their_tls_session() {
     std::fs::write(&cert_file, cert.cert.pem()).unwrap();
     std::fs::write(&key_file, cert.signing_key.serialize_pem()).unwrap();
     let server = start(&format!(
-        // A plain listener first, for /stats.json.
-        r#"{{"servers":[{{"server":{{"host":"127.0.0.1","port":0}}}},{{"server":{{"host":"127.0.0.1","port":0,"cert_file_name":{},"key_file_name":{}}}}}],"workers":{WORKERS}}}"#,
+        // A plain listener first, for /stats.json. Linux: `reusePort`, so the kernel spreads the
+        // connections over the workers and some must move (with one shared socket, the crowd and
+        // the wss connections can land on different workers, and then none moves).
+        r#"{{"servers":[{{"server":{{"host":"127.0.0.1","port":0}}}},{{"server":{{"host":"127.0.0.1","port":0,"cert_file_name":{},"key_file_name":{}}}}}],"workers":{WORKERS},"reusePort":true}}"#,
         serde_json::to_string(&cert_file).unwrap(),
         serde_json::to_string(&key_file).unwrap()
     ));
