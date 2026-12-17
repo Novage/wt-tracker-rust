@@ -9,6 +9,7 @@ pub mod echo;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
 pub mod fuzz;
+mod groups;
 mod http;
 pub mod logging;
 mod metrics;
@@ -61,6 +62,8 @@ pub(crate) struct Shared {
     pub metrics: Option<MetricsListener>,
     /// Kernel thread id of each worker (0 until it starts; Linux), for `/metrics` CPU per worker.
     pub worker_tids: Vec<AtomicI32>,
+    /// Peer groups (spec §13.9), if enabled: a connection's groups from its address.
+    pub peer_groups: Option<groups::PeerGroups>,
 }
 
 impl Shared {
@@ -270,6 +273,11 @@ pub fn start(config: Config) -> Result<Server, String> {
         (0..workers).map(|_| mpsc::unbounded_channel()).unzip();
     let router = foldhash::fast::RandomState::default();
     let seed = router.hash_one(0x5eed_u64);
+    let peer_groups = if config.peer_groups.enabled {
+        Some(groups::PeerGroups::load(&config.peer_groups)?)
+    } else {
+        None
+    };
     let shared = Arc::new(Shared {
         senders,
         router,
@@ -293,6 +301,7 @@ pub fn start(config: Config) -> Result<Server, String> {
             .map_or(0, |d| d.as_secs()),
         metrics: metrics_listener,
         worker_tids: (0..workers).map(|_| AtomicI32::new(0)).collect(),
+        peer_groups,
     });
     let certs: Vec<_> = shared
         .certs()

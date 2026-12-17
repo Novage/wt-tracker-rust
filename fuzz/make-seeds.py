@@ -129,6 +129,13 @@ write("protocol", "multi-swarm", bytes([1, 19]) + frames(
     b"\x04" + b"{ not json",
     b"\xe3",
 ))
+# Peer groups (selection 3), max_offers 2: 5 peers, so announces choose 2 of 4 by groups.
+write("protocol", "peer-groups", bytes([3, 1]) + frames(
+    *[bytes([c]) + announce(H, f"p{c}", 2) for c in range(5)],
+    b"\x01" + announce(H, "p1", 2),
+    b"\xe2",
+    b"\x06" + announce(H, "p6", 2),
+))
 # CI crash 2026-10-05: an info_hash equal to serde_json's reserved RawValue key (valid JSON).
 write("protocol", "reserved-key", bytes([0, 5]) + frames(
     b"\x01" + announce("$serde_json::private::RawValue", "pa", 1),

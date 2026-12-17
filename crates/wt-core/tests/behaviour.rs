@@ -188,6 +188,7 @@ fn completed_is_counted_once_and_never_reverts() {
                 left_zero: true,
                 numwant: None,
                 offers: None::<&[u32]>,
+                groups: &wt_core::NO_GROUPS,
             },
             &mut out,
         )

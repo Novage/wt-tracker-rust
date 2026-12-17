@@ -104,6 +104,7 @@ Settings this server adds (all optional):
 | `metrics` | off | `{"host": "127.0.0.1", "port": 9100}`: listener for Prometheus `GET /metrics`, `GET /swarms` and `GET /stats.json`; add `cert_file_name` + `key_file_name` for HTTPS and `username` + `password` for basic auth |
 | `websockets.compressOutgoingMinSize` | `1024` | with permessage-deflate, compress outgoing messages at least this long (0 = never, like the JS tracker) |
 | `tracker.offerSelection` | `sample` | how offers pick peers: `sample`, `window` or `round_robin` |
+| `peerGroups` | off | offers go first to peers on the same network (same IPv4 address / IPv6 /64), then the same site (/24, /48), then groups from CSV files (company site map, ASN, country; see `examples/peer-groups/`), with 25% random offers (they limit islands, carrier-grade NAT pairs and offer capture by many connections in one network; spec §13.9); `{"enabled": true}` turns it on with the built-in levels, which without files include the same provider block (/16, /32) (spec §13.9) |
 
 Every setting and its exact behaviour: [spec §13.1](docs/SPEC.md#131-configuration-js-format).
 Deliberate differences from the JS tracker: [spec §8](docs/SPEC.md#8-differences-from-the-js-fasttracker).

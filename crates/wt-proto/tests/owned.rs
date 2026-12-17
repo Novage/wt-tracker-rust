@@ -43,8 +43,24 @@ fn owned_message_round_trips_and_applies_identically() {
             let conn = ConnId(CONNS[i]);
             out_direct.clear();
             out_owned.clear();
-            apply(&mut direct, 0, conn, &message, &mut out_direct).unwrap();
-            apply(&mut via_owned, 0, conn, &owned.message(), &mut out_owned).unwrap();
+            apply(
+                &mut direct,
+                0,
+                conn,
+                &wt_core::NO_GROUPS,
+                &message,
+                &mut out_direct,
+            )
+            .unwrap();
+            apply(
+                &mut via_owned,
+                0,
+                conn,
+                &wt_core::NO_GROUPS,
+                &owned.message(),
+                &mut out_owned,
+            )
+            .unwrap();
             assert_eq!(texts(&out_owned), texts(&out_direct), "{name} frame {i}");
             if i == 2 {
                 assert_eq!(

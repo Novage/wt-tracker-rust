@@ -120,7 +120,8 @@ async fn serve(
                 return ended(&me, CloseReason::SocketError, peer, opened);
             }
             info.web_sockets.fetch_add(1, Relaxed);
-            let endpoint = TrackerEndpoint::new(&me, false, origin_key(head.origin.as_deref()));
+            let origin = origin_key(head.origin.as_deref());
+            let endpoint = TrackerEndpoint::new(&me, false, origin, peer);
             let result = driver::run(io, rest, limits(&me, listener), deflate, &endpoint).await;
             let conn = endpoint.conn;
             match (result, endpoint.moving.take()) {
@@ -198,7 +199,7 @@ pub(crate) async fn adopted(me: Rc<Worker>, adopt: Adopt) {
         opened,
         origin,
     } = adopt;
-    let endpoint = TrackerEndpoint::new(&me, true, origin);
+    let endpoint = TrackerEndpoint::new(&me, true, origin, peer);
     // Placed connections never detach again; a parked result would be dropped (closed).
     let reason = driver::resume(parked, first, limits, &endpoint)
         .await
@@ -286,8 +287,13 @@ fn origin_key(origin: Option<&str>) -> Box<str> {
 }
 
 impl TrackerEndpoint {
-    fn new(me: &Rc<Worker>, placed: bool, origin: Box<str>) -> Self {
-        let (conn, notify, closed) = me.register(placed, origin);
+    fn new(me: &Rc<Worker>, placed: bool, origin: Box<str>, peer: SocketAddr) -> Self {
+        let groups = me
+            .shared
+            .peer_groups
+            .as_ref()
+            .map_or(wt_core::NO_GROUPS, |g| g.lookup(peer.ip()));
+        let (conn, notify, closed) = me.register(placed, origin, groups);
         if me.is_draining() {
             // Upgraded (or moved here) during a graceful shutdown.
             me.begin_close_with(conn, close::GOING_AWAY);

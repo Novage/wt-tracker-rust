@@ -181,16 +181,17 @@ fn main() {
             (start.elapsed(), out)
         }));
     }
-    for (suffix, offer_selection) in [
+    let with = |offer_selection| Settings {
+        offer_selection,
+        ..Settings::default()
+    };
+    for (suffix, settings) in [
         // "" is the default (RandomSample); the JS tracker always uses a random window.
-        ("", OfferSelection::RandomSample),
-        ("_window", OfferSelection::RandomWindow),
-        ("_round_robin", OfferSelection::RoundRobin),
+        ("", with(OfferSelection::RandomSample)),
+        ("_window", with(OfferSelection::RandomWindow)),
+        ("_round_robin", with(OfferSelection::RoundRobin)),
+        ("_grouped", grouped_settings()),
     ] {
-        let settings = Settings {
-            offer_selection,
-            ..Settings::default()
-        };
         if !suffix.is_empty() {
             let mut shard = new_shard_with(settings);
             run_multi_peer_join(&mut shard, &mut Counter::default(), &ids, 0);

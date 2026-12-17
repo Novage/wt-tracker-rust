@@ -6,6 +6,16 @@ use crate::Key;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ConnId(pub u64);
 
+/// Most group levels a connection can have (spec §5.2, peer groups).
+pub const MAX_GROUP_LEVELS: usize = 8;
+
+/// A connection's peer groups: one opaque id per level, finest level first; `0` = not in a
+/// group at that level. Only used when [`crate::Settings::peer_groups`] is set.
+pub type Groups = [u32; MAX_GROUP_LEVELS];
+
+/// No groups (peer groups off, or a connection without any).
+pub const NO_GROUPS: Groups = [0; MAX_GROUP_LEVELS];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnnounceEvent {
     /// No `event` field (or `"paused"` / `"update"`): a periodic re-announce.
@@ -35,6 +45,8 @@ pub enum Request<'a, O> {
         /// `None` when `numwant` is missing or not an integer: no offers are sent.
         numwant: Option<u32>,
         offers: Option<&'a [O]>,
+        /// The announcing connection's groups; taken when the peer is created.
+        groups: &'a Groups,
     },
     /// Delivered only if `info_hash` names a swarm, the sender `peer_id` is a peer of the
     /// requesting connection in it, and `to_peer_id` is in it too; otherwise dropped

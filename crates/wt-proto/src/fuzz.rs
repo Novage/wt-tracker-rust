@@ -4,12 +4,12 @@
 //! [`OwnedMessage`] (the cross-worker path) to a second shard give identical output. Also run by
 //! `cargo test` over the seed corpus and mutations of it.
 
-use wt_core::{ConnId, OfferSelection, Settings, Shard};
+use wt_core::{ConnId, NO_GROUPS, OfferSelection, PeerGroupSettings, Settings, Shard};
 
 use crate::{Backend, DefaultBackend, Encoder, OwnedMessage, apply};
 
-/// Frames are separated by `0xFF` (never in UTF-8 text). `data[0]`: offer selection, `data[1]`:
-/// `max_offers`. Each frame's first byte: connection (bits 0–2) and kind (bits 5–7: 7 =
+/// Frames are separated by `0xFF` (never in UTF-8 text). `data[0]`: offer selection (3: peer
+/// groups, two levels from the connection number), `data[1]`: `max_offers`. Each frame's first byte: connection (bits 0–2) and kind (bits 5–7: 7 =
 /// disconnect, 6 = expiry after 30 s, else the rest of the frame is a message).
 pub fn protocol(data: &[u8]) {
     let [selection, max_offers, frames @ ..] = data else {
@@ -22,7 +22,12 @@ pub fn protocol(data: &[u8]) {
             OfferSelection::RandomSample,
             OfferSelection::RandomWindow,
             OfferSelection::RoundRobin,
-        ][(*selection % 3) as usize],
+            OfferSelection::RandomSample,
+        ][(*selection % 4) as usize],
+        peer_groups: (*selection % 4 == 3).then_some(PeerGroupSettings {
+            levels: 2,
+            random_permille: 250,
+        }),
     };
     let (mut direct, mut owned) = (Shard::new(settings, 7), Shard::new(settings, 7));
     let (mut out_direct, mut out_owned) = (Encoder::new(), Encoder::new());
@@ -32,6 +37,11 @@ pub fn protocol(data: &[u8]) {
             continue;
         };
         let conn = ConnId(u64::from(control & 7));
+        let mut groups = NO_GROUPS;
+        if settings.peer_groups.is_some() {
+            groups[0] = u32::from(control & 3) + 1;
+            groups[1] = u32::from(control & 4) + 1;
+        }
         match control >> 5 {
             7 => {
                 direct.disconnect(conn, &mut out_direct);
@@ -44,9 +54,16 @@ pub fn protocol(data: &[u8]) {
             }
             _ => {
                 if let Ok(message) = DefaultBackend::parse(text) {
-                    let a = apply(&mut direct, now, conn, &message, &mut out_direct);
+                    let a = apply(&mut direct, now, conn, &groups, &message, &mut out_direct);
                     let copy = OwnedMessage::copy_from(text, &message);
-                    let b = apply(&mut owned, now, conn, &copy.message(), &mut out_owned);
+                    let b = apply(
+                        &mut owned,
+                        now,
+                        conn,
+                        &groups,
+                        &copy.message(),
+                        &mut out_owned,
+                    );
                     assert_eq!(a.is_ok(), b.is_ok());
                 }
             }

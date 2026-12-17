@@ -6,5 +6,11 @@ mod request;
 mod shard;
 
 pub use key::{Key, MAX_KEY_LEN};
-pub use request::{AnnounceEvent, ConnId, NullOutbox, Outbox, Request, TrackerError};
-pub use shard::{OfferSelection, Settings, Shard, SwarmStats};
+pub use request::{
+    AnnounceEvent, ConnId, Groups, MAX_GROUP_LEVELS, NO_GROUPS, NullOutbox, Outbox, Request,
+    TrackerError,
+};
+pub use shard::{
+    FILL, OFFER_COUNTERS, OfferSelection, PeerGroupSettings, RANDOM_SHARE, Settings, Shard,
+    SwarmStats,
+};

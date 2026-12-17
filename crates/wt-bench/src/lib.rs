@@ -3,7 +3,10 @@
 
 use std::hint::black_box;
 
-use wt_core::{AnnounceEvent, ConnId, Key, Outbox, Request, Settings, Shard};
+use wt_core::{
+    AnnounceEvent, ConnId, Groups, Key, NO_GROUPS, Outbox, PeerGroupSettings, Request, Settings,
+    Shard,
+};
 
 pub const OFFERS_PER_ANNOUNCE: usize = 10;
 pub const NUMWANT: u32 = 10;
@@ -91,6 +94,29 @@ pub fn new_shard_with(settings: Settings) -> Shard {
     Shard::new(settings, 0x5eed)
 }
 
+/// `_grouped` scenarios (Rust only): peer groups on with the default built-in levels and
+/// random share (spec §13.9).
+pub fn grouped_settings() -> Settings {
+    Settings {
+        peer_groups: Some(PeerGroupSettings {
+            levels: 3,
+            random_permille: 250,
+        }),
+        ..Settings::default()
+    }
+}
+
+/// The groups of connection `conn` in `_grouped` scenarios: 4 connections per network (NAT),
+/// 64 per site, 1024 per provider block.
+#[inline]
+pub fn bench_groups(conn: u64) -> Groups {
+    let mut groups = NO_GROUPS;
+    groups[0] = (conn / 4) as u32 + 1;
+    groups[1] = (conn / 64) as u32 + 1;
+    groups[2] = (conn / 1024) as u32 + 1;
+    groups
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn announce(
@@ -103,6 +129,10 @@ pub fn announce(
     event: AnnounceEvent,
     offers: bool,
 ) {
+    let groups = match shard.settings().peer_groups {
+        Some(_) => bench_groups(conn),
+        None => NO_GROUPS,
+    };
     shard
         .handle(
             now,
@@ -114,6 +144,7 @@ pub fn announce(
                 left_zero: false,
                 numwant: Some(NUMWANT),
                 offers: offers.then_some(&OFFERS[..]),
+                groups: &groups,
             },
             out,
         )

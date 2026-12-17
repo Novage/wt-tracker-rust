@@ -514,6 +514,32 @@ pub(crate) async fn render(me: &Rc<Worker>) -> String {
         &stats,
         |s| s.expired,
     );
+    if let Some(groups) = &shared.peer_groups {
+        let levels = groups.names.len();
+        let labels: Vec<&str> = groups
+            .names
+            .iter()
+            .map(String::as_str)
+            .chain(["random", "fill"])
+            .collect();
+        t.per_worker_label(
+            "wt_offers_by_level_total",
+            "counter",
+            "Peer groups: offers sent to a peer of the announcer's group at each level, to random \
+             peers (the random share), and to any peers (the fill, also when every peer gets one).",
+            &stats,
+            "level",
+            &labels,
+            // Labels after the levels: the random share, then the fill.
+            |s, i| {
+                s.offers_by_level[if i < levels {
+                    i
+                } else {
+                    wt_core::RANDOM_SHARE + i - levels
+                }]
+            },
+        );
+    }
     if shared.certs().next().is_some() {
         t.family(
             "wt_tls_reloads_total",

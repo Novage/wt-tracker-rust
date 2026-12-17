@@ -42,7 +42,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-const STATES: [&str; 2] = ["multi_peer_join", "join_many_swarms"];
+const STATES: [&str; 3] = [
+    "multi_peer_join",
+    "join_many_swarms",
+    "multi_peer_join_grouped",
+];
 
 fn rss_bytes() -> i64 {
     let out = Command::new("ps")
@@ -60,14 +64,20 @@ fn rss_bytes() -> i64 {
 fn measure(name: &str) -> Value {
     let ids = Ids::new(MANY_SWARMS_PEERS, MANY_SWARMS_SWARMS);
     let build: fn(&mut Shard, &Ids) = match name {
-        "multi_peer_join" => |s, ids| run_multi_peer_join(s, &mut Counter::default(), ids, 0),
+        "multi_peer_join" | "multi_peer_join_grouped" => {
+            |s, ids| run_multi_peer_join(s, &mut Counter::default(), ids, 0)
+        }
         "join_many_swarms" => |s, ids| run_join_many_swarms(s, &mut Counter::default(), ids),
         _ => panic!("unknown state {name}"),
     };
 
     let rss_before = rss_bytes();
     let before = LIVE.load(Ordering::Relaxed);
-    let mut shard = new_shard();
+    let mut shard = if name.ends_with("_grouped") {
+        new_shard_with(grouped_settings())
+    } else {
+        new_shard()
+    };
     build(&mut shard, &ids);
     let bytes = LIVE.load(Ordering::Relaxed) - before;
     let rss = rss_bytes() - rss_before;

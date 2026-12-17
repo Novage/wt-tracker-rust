@@ -185,9 +185,37 @@ pub fn announce_with(
             left_zero: false,
             numwant,
             offers,
+            groups: &wt_core::NO_GROUPS,
         },
         out,
     )
+}
+
+/// An announce with all 10 offers, `numwant` 100 and the connection's peer `groups`.
+pub fn announce_grouped(
+    shard: &mut Shard,
+    out: &mut Recorder,
+    conn: u64,
+    info_hash: &str,
+    peer_id: &str,
+    groups: wt_core::Groups,
+) {
+    shard
+        .handle(
+            0,
+            ConnId(conn),
+            Request::Announce {
+                info_hash: info_hash.as_bytes(),
+                peer_id: peer_id.as_bytes(),
+                event: AnnounceEvent::None,
+                left_zero: false,
+                numwant: Some(100),
+                offers: Some(&OFFERS),
+                groups: &groups,
+            },
+            out,
+        )
+        .unwrap();
 }
 
 pub fn stop(shard: &mut Shard, out: &mut Recorder, conn: u64, info_hash: &str, peer_id: &str) {

@@ -38,7 +38,7 @@ This file describes the **implemented** behaviour. Planned work is listed only i
 |---|---|
 | `crates/wt-core` | `Shard`, `Key`, `Request`, `Outbox`, `Settings` |
 | `crates/wt-proto` | wire protocol: `handle`, parser backends, `Encoder` (§7) |
-| `crates/wt-server` | the server, binary `wt-tracker` (§13); `src/ws/` own WebSocket framing (`codec`), permessage-deflate (`deflate`) and connection driver (`driver`); `placement` info_hash directory, worker loads and placement choices (§13.3); `stats` / `metrics` / `reasons` / `logging` (§13.5, §13.7, §13.8); `auth` basic auth and `process` `/proc` readers for the metrics listener (§13.7); `echo` + `examples/ws-echo.rs` echo server for conformance testing |
+| `crates/wt-server` | the server, binary `wt-tracker` (§13); `src/ws/` own WebSocket framing (`codec`), permessage-deflate (`deflate`) and connection driver (`driver`); `placement` info_hash directory, worker loads and placement choices (§13.3); `stats` / `metrics` / `reasons` / `logging` (§13.5, §13.7, §13.8); `groups` peer groups: levels, CSV range tables, lookup (§13.9); `auth` basic auth and `process` `/proc` readers for the metrics listener (§13.7); `echo` + `examples/ws-echo.rs` echo server for conformance testing |
 | `crates/wt-loadgen`, `loadtest/run.sh` | load generator (tokio-tungstenite, or its own client `src/client.rs` for permessage-deflate and wire bytes), wire smoke check, JS vs Rust load test (§14) |
 | `loadtest/autobahn.sh` | Autobahn testsuite (docker) against `ws-echo`, ws and wss, incl. compression (§9) |
 | `loadtest/aquatic.sh`, `loadtest/aquatic/` | load test against aquatic_ws in a Linux container (§14) |
@@ -46,7 +46,7 @@ This file describes the **implemented** behaviour. Planned work is listed only i
 | `fuzz/` | cargo-fuzz targets (separate workspace, nightly); target logic in `wt-server::fuzz` / `wt-proto::fuzz` (feature `fuzzing`); seed corpus from `fuzz/make-seeds.py` (§9) |
 | `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE`, `NOTICE` | overview, changes, vulnerability reporting, Apache-2.0 |
 | `rust-toolchain.toml` | Rust 1.98.1 (also `rust-version = "1.98"` in `Cargo.toml`) |
-| `crates/wt-core/tests` | ported JS tests, behaviour tests, model-based proptest |
+| `crates/wt-core/tests` | ported JS tests, behaviour tests, model-based proptest, peer groups |
 | `crates/wt-bench` | `wt-bench` (timing + scaling), `wt-bench-mem` (memory) |
 | `crates/wt-difftest`, `difftest/run.ts` | wire-level differential test: same random frame traces through the JS tracker and Rust `wt-proto` + `Shard` |
 | `bench/fixtures/offer.sdp` | realistic 1.3 KB WebRTC data-channel offer used by the protocol benchmarks |
@@ -54,6 +54,7 @@ This file describes the **implemented** behaviour. Planned work is listed only i
 | `bench/run.sh`, `bench/compare.ts` | run both sides and regenerate §11 |
 | `docs/SPEC.md` | this specification |
 | `docs/install-oracle-ampere-a1.md` | install guide for Oracle Cloud Ampere A1 with certbot (ports, stateless security rules, systemd, renewal by reload) |
+| `examples/peer-groups/` | example peer groups level file (company site map, §13.9) |
 | `monitoring/` | monitoring kit on `/metrics` alone: Grafana dashboard (`grafana-dashboard.json`), Prometheus alert rules (`alerts.yaml`), setup guide for Grafana Cloud's free tier or Prometheus (§13.7) |
 | `AGENTS.md` | agent-neutral working rules (spec upkeep, checklist); `CLAUDE.md` imports it |
 | `.agents/skills/` | shared agent skills; `.claude/skills` symlinks here |
@@ -78,17 +79,32 @@ is ≥ 0x80 (2 bytes in UTF-8). Longer keys are rejected (§5.8).
 **Storage** (indices are `u32`):
 
 ```text
-swarms:  Slab<Swarm  { slots: Vec<Slot{conn, member}>, completed, cursor, info_hash }>
+swarms:  Slab<Swarm  { slots: Vec<Slot{conn, member}>, completed, cursor, info_hash,
+                       groups: Option<Box<SwarmGroups { slots: Vec<u32>,
+                                                        buckets: Option<Buckets> }>> }>
 peers:   Slab<Peer   { conn, members: SmallVec<[{swarm, member}; 2]>, peer_id }>
 members: Slab<Member { peer, swarm, pos, last_seen, completed }>
 swarm_by_hash, peer_by_id: hashbrown::HashTable<u32>     // keys read from the slabs
 conn_peers: HashMap<ConnId, SmallVec<[u32; 2]>>
 hasher: foldhash, randomly seeded (HashDoS-resistant); rng: fastrand, seeded per shard
+peer_groups: Vec<u32>                     // `levels` per peer index; peer groups on only
+offers_by_level: [u64; MAX_GROUP_LEVELS + 2]
 ```
 
 - `Swarm.slots` caches each member's connection, so offer fan-out reads one contiguous array.
 - `Member.pos` is the member's index in `Swarm.slots`. Removal is a swap-remove that fixes the
   moved member's `pos` in O(1).
+- **Peer groups** (`Settings::peer_groups`, off by default; §5.2): `Groups = [u32; 8]`
+  (`MAX_GROUP_LEVELS = 8`), one group id per level, `0` = no group at that level. A peer takes
+  the groups of the announce that creates it and keeps their first `levels` ids
+  (`peer_groups[p * levels..]`). Each swarm keeps its slots' group ids in `groups.slots`
+  (`levels` per slot, in slot order, swap-removed with `slots`: 4 B per level per membership);
+  `groups` is boxed, so that it adds only 8 B to a swarm while off. A swarm of
+  `BUCKETS_FROM = 128` members or more also has `Buckets` (in `groups.buckets`): per level a
+  `HashMap<group, SmallVec<[slot pos; 2]>>` (foldhash) and `bpos` (per slot position, its index
+  in its group's list; `u32::MAX` for group 0). A push appends to the list; a slot swap-remove
+  is mirrored in the lists and `bpos` in O(levels). Buckets are dropped when a removal leaves
+  fewer than `BUCKETS_BELOW = 64` members (hysteresis). Off: none of this state exists.
 
 ## 4. Invariants
 
@@ -105,13 +121,19 @@ tests call it after every step.
 6. `conn_peers[c]` lists exactly the peers whose `conn == c`, and is never empty.
 7. Totals agree: Σ slots = Σ peer memberships = members; the index table sizes equal the slab
    sizes.
+8. Peer groups off: no `peer_groups` and no swarm `groups`. On: every peer has groups; every
+   swarm has `groups`, and `groups.slots` has `levels` ids per slot, equal to the slot's peer's groups; a swarm of
+   ≥ `BUCKETS_FROM` members has buckets with `levels` levels and one below `BUCKETS_BELOW` has
+   none; in buckets, each slot with a group ≠ 0 is in exactly its group's list at every level,
+   `bpos` points back to it, and no list is empty or holds other entries.
 
 ## 5. Behaviour
 
 ### 5.1 Announce (`Request::Announce`)
 
 Input: `info_hash`, `peer_id`, `event` (`None` | `Started` | `Completed`), `left_zero`,
-`numwant: Option<u32>`, `offers: Option<&[O]>`.
+`numwant: Option<u32>`, `offers: Option<&[O]>`, `groups: &Groups` (the connection's peer groups,
+`NO_GROUPS` when off; used only when a peer is created, steps 2 and 3).
 
 1. Both keys must be ≤ `MAX_KEY_LEN`, otherwise `Err(KeyTooLong)` with no state change.
 2. If `peer_id` is known on a **different** connection, that peer is removed entirely (all its
@@ -146,6 +168,25 @@ others; measured by `random_sample_does_not_cluster_neighbours`. Adjacent entrie
 peers that joined at the same time. All three strategies give every peer the same chance of
 receiving offers. Only `RandomSample` makes the receivers of one announce independent of each
 other.
+
+**Peer groups** (`Settings::peer_groups = Some { levels, random_permille }`): replaces
+`offer_selection` when `0 < n < members − 1` (with `n == members − 1` every other member gets an
+offer as above, counted as fill). The `n` distinct receivers are chosen in this order:
+
+1. **Random share:** `q = ⌊n × random_permille / 1000⌋`, plus 1 with probability
+   `(n × random_permille mod 1000) / 1000` (one RNG draw); `q` uniformly random others.
+2. **Levels**, finest first (`0..levels`; a level where the announcer's group is 0 is skipped):
+   uniformly random others in the announcer's group at that level, not chosen yet, up to the
+   number still missing. Candidates come from the bucket list, or, in a swarm without buckets,
+   from a scan of `groups.slots`.
+3. **Fill:** uniformly random others not chosen yet, up to `n`.
+
+Sampling (`pick`): candidate sets of ≤ 16 are filtered (self and chosen removed) and sampled by a
+partial Fisher–Yates; larger sets by rejection sampling (at most `8k + 32` draws for `k`
+receivers), then, only if still short, in order from a random start. Offers `0..n` go to the
+receivers in the order chosen. `offers_by_level` counts receivers per level, random share and
+fill (`Shard::offer_counters()`; `wt_offers_by_level_total`, §13.7). Peer groups off: the
+behaviour and RNG use are exactly as without the feature.
 
 ### 5.3 Answer (`Request::Answer { info_hash, peer_id, to_peer_id, answer }`)
 
@@ -208,6 +249,7 @@ expiry, and a connection change. It corresponds to JS `onRemovePeer`.
 | `max_offers` | 20 | max offers forwarded per announce |
 | `announce_interval` | 20 | seconds; sent in replies; expiry timeout is 2× this |
 | `offer_selection` | `RandomSample` | §5.2 |
+| `peer_groups` | `None` | `Some(PeerGroupSettings { levels: 1..=8, random_permille: 0..=1000 })` turns peer groups on (§3, §5.2) |
 
 `Shard::new(settings, seed)`: `seed` seeds the offer RNG (deterministic tests).
 
@@ -280,7 +322,9 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
 
 - Ids are unescaped directly into the inline `Key`; offers are kept in `SmallVec<[Payload; 20]>`;
   only scrape hashes with escapes allocate (`Cow`).
-- `handle_with::<B>` = `B::parse` + `apply(shard, now, conn, &Message, out)`. `Message::route_info_hash()`
+- `handle_with::<B>` = `B::parse` + `apply(shard, now, conn, &NO_GROUPS, &Message, out)`;
+  `apply(shard, now, conn, groups: &Groups, &Message, out)` takes the connection's peer groups
+  (§13.9). `Message::route_info_hash()`
   gives the `info_hash` that picks the shard (`None` for scrapes, unmatchable stops, answers
   without a usable string `info_hash`).
 - `OwnedMessage::new(frame: Bytes, &message)` makes a parsed message `Send` without copying (the
@@ -302,6 +346,7 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
 | Topic | JS | Rust | Why |
 |---|---|---|---|
 | Partial offer fan-out | random window | `RandomSample` by default; window and round-robin available | no clustering of receivers; costs about 30 ns per announce |
+| Peer groups (`peerGroups`, §13.9) | none | optional, off by default: offers to the announcer's own network / site / file-defined groups first, with a random share | local peering for company networks and ISPs; off = the same behaviour as before |
 | Key length | any string | ≤ 40 bytes, else `KeyTooLong` | inline keys, no allocation |
 | Time | `performance.now()` ms, internal `setInterval` sweep | caller passes `now` seconds and calls `expire` | sans-IO, deterministic |
 | Malformed `offers` | error only when an offer is actually sent (swarm > 1, integer `numwant`), after the reply and possibly some offers went out | `BadField("offers")` before anything happens, whenever offers are malformed | all-or-nothing; affects only malformed clients |
@@ -379,7 +424,13 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   `OfferSelection` variant. New operations or semantics must be added to the model. It models
   answers (§5.3) and stop ownership (§5.4); `model.proptest-regressions` keeps the shrunk
   counterexamples of a run without those checks (a stop and an answer from another connection),
-  replayed before new cases.
+  replayed before new cases. `shard_matches_model_peer_groups` runs it with peer groups on (2
+  levels; the model checks counts, distinct receivers and never self).
+- `tests/simulation.rs` also runs with peer groups on (3 levels, 250‰).
+- `tests/peer_groups.rs` (§5.2): buckets built and dropped through joins, stops and disconnects
+  of up to 400 peers (invariants after every step; swarm ≥ 200 then < 64), offers to the own
+  network then the own site with and without buckets (counters per level), a peer without
+  groups served by the fill, the random share kept within ±2% over 2000 announces.
 - Every public behaviour change must go through `check_invariants()` in tests.
 - `crates/wt-proto/tests` (each runs against **every** compiled-in backend; `cargo test
   --workspace` enables `sonic` through `wt-bench`):
@@ -509,6 +560,12 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   reload, a rejected key reported on each reload, the counters; a client that prefers
   X25519MLKEM768 gets X25519. `logging.rs`: civil dates both
   ways.
+- `crates/wt-server/src/groups.rs` unit tests (§13.9): level order and defaults (provider block
+  on / off by files, explicit value, `providerBlock` position, errors), CSV tables (CIDR, single
+  address, start–end, tab, quotes, extra columns, nested and partly overlapping ranges, whole
+  address spaces, IPv6), bad lines with their line number, built-in levels (IPv4 / IPv6 masks,
+  IPv4-mapped IPv6). `config.rs`: `peerGroups` off by default, the settings mapping, invalid
+  `randomShare` / files.
 - `tests/observability.rs` (§13.7): `/swarms` (top 3 of 6 swarms over 4 shards by peers,
   `total`, `missing` empty, `top=0` / default = all, `top=x` → 400, not on the public listener,
   its hex matching `?infoHash=`); connections counted by reason (`client_close`, `rejected`
@@ -525,7 +582,11 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   series checked on Linux); `/origins` (connections and announced per origin over 2 workers,
   `""` without `Origin`, a 616-byte origin shortened, `top=1` with `total`, `top=x` → 400, not
   on the public listener, closed connections no longer counted, `missing` empty) and a
-  connection moved at its first announce (4 workers, `content`) counted once. `tests/suite`: a
+  connection moved at its first announce (4 workers, `content`) counted once; peer groups
+  (§13.9: a CSV file level, `randomShare: 0`, 2 workers with `hash` placement, 6 swarms of 12
+  loopback clients): every offer counted at `sameNetwork`, none at the other levels, `random` or
+  `fill`, the file level labelled by its file name; the swarms on the other worker check that
+  remote requests carry the connection's groups. `tests/suite`: a
   WebSocket waits while two silent TCP clients hold both places of `maxPendingConnections: 2`
   and is upgraded when one leaves (`wt_accept_waits_total` ≥ 1); the
   exact
@@ -569,11 +630,12 @@ and message counting. The tables check that both sides emit the same message cou
 | `reannounce` | every membership of `multi_peer_join` re-announces with 10 offers | announce |
 | `reannounce_one_swarm` | every peer of `join_one_swarm` re-announces with 10 offers | announce |
 | `*_window`, `*_round_robin` | the same, with the other `OfferSelection` (Rust only) | announce |
+| `*_grouped` | the same with peer groups on (Rust only; 3 levels, random share 250‰; groups by connection: 4 per network, 64 per site, 1024 per provider block); the message counts must equal the JS twin's | announce |
 | `answer` | 1M answers between pseudo-random members of one swarm, each from the sender's connection (`answer_pair`: target `t`, swarm `mp_swarm(t, 0)`, sender `t + MP_SWARMS`), all delivered | answer |
 | `stop_all` | stop every membership of `multi_peer_join` | stop |
 | `disconnect_all` | disconnect all 100k conns of `multi_peer_join` | disconnect |
 | `expire_sweep` | `multi_peer_join` at t=0, even peers refreshed at t=30, sweep at t=45 | per membership scanned |
-| memory | live heap after building `multi_peer_join` / `join_many_swarms` | bytes per membership |
+| memory | live heap after building `multi_peer_join` / `join_many_swarms`; `multi_peer_join_grouped`: `multi_peer_join` with peer groups on, as `*_grouped` (vs JS `multi_peer_join`) | bytes per membership |
 | scaling | re-announce on 1/2/4/8 threads. Strong: one state split by `swarm % N`. Weak: a full copy per thread. | aggregate announces/s |
 | `proto_parse_announce` | parse one of 1000 distinct ~14 KB announce frames (10 offers × 1.3 KB SDP from `bench/fixtures/offer.sdp`); JS: `StringDecoder` + `JSON.parse` like uws-tracker | parse |
 | `proto_encode_announce` | encode reply + 10 offers from a parsed announce; JS: FastTracker's reused objects + `JSON.stringify` | encode |
@@ -702,6 +764,13 @@ Strong: one 600k-membership state split across N shards by `swarm % N`. Weak: ev
 
 - **Memory:** about 150 B per membership, the same as JS. Shrinking the key to 24 bytes
   saved only 12%. Remaining costs are the per-connection map and slab/`Vec` growth slack.
+- **Peer groups (done, off by default, §5.2, §13.9):** offers first to peers on the same
+  network / site / file-defined group (company site map, ASN, country), with a random share
+  against islands. First measurement (M1, machine not idle): `reannounce` 344 vs 121 ns,
+  `reannounce_one_swarm` 154 vs 74 ns, 198 vs 153 B per membership; a first design with buckets
+  from 32 members and a `Vec` per group cost 1079 ns and 457 B (bucket maps and one allocation
+  per group in every small swarm). Planned: reload the CSV files on SIGHUP (today: at start
+  only); network-health matching from client reports (not in the protocol today).
 - **Parsing speed (protocol, next):** parsing is ~80% of the Rust pipeline (§11). Next step: a
   custom structural scanner (SIMD search for `"` / `\` plus control-character check, `memchr`
   or `std::simd`) behind the `Backend` trait.
@@ -888,6 +957,7 @@ defaults (like the JS tracker). `wt_server::start(Config) -> Server` runs it in-
 | `shutdownTimeout` (new) | 5 | seconds a graceful shutdown waits for connections to close (§13.6) |
 | `maxPendingConnections` (new) | 16384 | connections accepted but not yet upgraded (TLS handshake, HTTP head), for the whole server, split evenly over the workers (`ceil(n / workers)` each); a worker with its share in use does not accept until one finishes its handshake (§13.2); `0` = no limit |
 | `tlsReloadInterval` (removed) | — | an earlier file watcher; ignored with a startup warning (certificates reload on SIGHUP only) |
+| `peerGroups` (new) | off | `{"enabled": false, "sameNetwork": true, "sameSite": true, "sameProviderBlock": null, "files": [], "randomShare": 0.25}`: offers to the announcer's own groups first (§13.9). Checked only when `enabled`: `randomShare` 0–1, at most 8 levels, at least 1, `"providerBlock"` in `files` at most once and not with `sameProviderBlock: false`, no two levels with one name (two files with one file name) and no file named `random` or `fill` → config error; a file that cannot be read or has a bad line → error at startup |
 | `logLevel` (new) | `info` | `error` / `warn` / `info` / `debug` (§13.8); unknown value → config error |
 | `metrics` (new) | — (off) | `{"host", "port", "cert_file_name", "key_file_name", "username", "password"}` (defaults `127.0.0.1`, 9100, none): listener for `GET /metrics`, `GET /swarms` and `GET /stats.json` (§13.7), accepted by worker 0; port 0 = any (`Server::metrics_addr`). `cert_file_name` + `key_file_name`: HTTPS (else plain HTTP); `username` + `password`: HTTP basic auth on every route (else none). Each pair must be set together, the username and password must not be empty and the username must not contain `:` → config error; basic auth without TLS → `config_warning` (§13.8) |
 
@@ -1182,6 +1252,7 @@ the hot path) and gathered as in §13.4. Families:
 | `wt_pending_connections` | gauge | worker | places of `maxPendingConnections` in use: connections accepted but not yet upgraded, plus one for each accept loop waiting in `accept()` (so ≥ 1 per listener when idle; 0 without a limit; §13.2) |
 | `wt_accept_waits_total` | counter | worker | times the worker stopped accepting because its share of `maxPendingConnections` was in use (§13.2) |
 | `wt_expired_peers_total` | counter | worker | peers removed by expiry |
+| `wt_offers_by_level_total` | counter | worker, `level` | peer groups on only (§13.9): receivers chosen at each level (`sameNetwork`, `sameSite`, `sameProviderBlock`, or the file name of a file level, in level order), by the random share (`random`) and by the fill (`fill`, also when every other member gets an offer); counted by the shard that sent the offers |
 | `wt_dropped_messages_total` | counter | – | messages dropped by `maxBackpressure` |
 | `wt_directory_entries` | gauge | – | info_hashes bound in the directory (`content`) |
 | `wt_tls_reloads_total` | counter | `listener`, `result` | certificate reloads of a TLS listener (wss:// or the HTTPS metrics listener) on request (SIGHUP or `Server::reload_tls`): `ok` (a new certificate served), `error` (kept the old one); unchanged reloads are not counted |
@@ -1218,6 +1289,59 @@ Until the configured level is set (`logging::init`, called by the binary after r
 configuration) the level is `warn`: configuration errors are written, and in-process use
 (`wt_server::start` in tests) logs only warnings and errors. Log lines that cannot be written
 (stderr closed) are dropped; logging never stops the tracker.
+
+### 13.9 Peer groups
+
+`peerGroups.enabled: true` gives each connection a group id at every level from its IP address
+(the TCP peer address; an IPv4-mapped IPv6 address counts as IPv4), when it is accepted. The ids
+go with every request of the connection, also to another worker's shard
+(`Event::Request { conn, message: Box<(Groups, OwnedMessage)> }`) and with a moved connection, and a peer takes them
+when it is created (§5.1). The shard prefers receivers in the announcer's groups (§5.2).
+
+| Level | IPv4 | IPv6 | Default |
+|---|---|---|---|
+| `sameNetwork` | the address | /64 | on |
+| `sameSite` | /24 | /48 | on |
+| `sameProviderBlock` | /16 | /32 | `null`: on without `files`, off with them; `true` / `false` wins |
+| each item of `files` | the label of the file's range that contains the address | same | as listed |
+
+Order, finest first: `sameNetwork`, `sameSite`, `sameProviderBlock` (when on and not in
+`files`), then `files` in list order. The name `"providerBlock"` in `files` places the
+provider-block level at that position (and turns it on). At most 8 levels; metrics name a file
+level by its file name, so two files with one file name, or a file named `random` or `fill`,
+are a config error. The address is the TCP peer's: behind a proxy every connection has the
+proxy's address and one group. Built-in levels: `foldhash` (one seed per server) of (level, family,
+masked address) → `u32`, 0 mapped to 1; two groups merge only on a hash collision. File levels:
+binary search in sorted disjoint ranges; no matching range → group 0 (the level is skipped for
+this connection).
+
+Trade-offs (the reason for `randomShare`): (1) behind carrier-grade NAT many unrelated
+subscribers share one IPv4 address, so `sameNetwork` sends their offers to each other first,
+and such pairs connect only if the NAT hairpins (mobile networks: consider `sameNetwork: false`);
+(2) an attacker with many connections in the victims' /24 (or /16 with the provider block)
+gets up to `1 − randomShare` of their offers instead of a uniform share; only the random share
+limits this.
+
+**CSV files** (read once at start; UTF-8, a leading byte order mark skipped): one entry per
+line; blank lines and lines starting with `#` skipped (a header row is a bad line: remove it or
+start it with `#`); fields separated by `,` or tab and trimmed; `network,label` (CIDR or a single
+address) or `start,end,label` (both addresses of one family, start ≤ end; DB-IP Lite layout); in both
+forms an IPv4-mapped IPv6 end (`::ffff:a.b.c.d`) counts as IPv4, as for connections, before the
+family and order checks (`::ffff:10.9.0.0/112` is an IPv4 range; a range whose ends then differ
+in family, e.g. `::ffff:0:0/95`, is an error; a mapped network needs a prefix of /96 or more:
+`::ffff:10.9.0.0/16` is the IPv6 range `::/16` and matches no IPv4 client). IPv4 clients match only IPv4 ranges: the mapped
+part of a range like `::/0` matches no client;
+further columns ignored (so iptoasn `ip2asn` TSV and DB-IP ASN / country Lite CSV load as they
+are: the label is the third column, e.g. the ASN or the country); a label in double quotes loses
+them (it cannot contain `,` or tab: fields are split at every separator, so that is an error);
+an empty label is an error. Each distinct label is one group (ids 1… by first
+appearance). Overlaps: a range inside another wins inside it (the most specific network); of
+two partly overlapping ranges, the later-starting one wins the overlap; of equal ranges, the
+later line. A bad line fails the start with `peerGroups: <file>:<line>: <message>`.
+
+Example: `examples/peer-groups/sites.csv`, a company site map (a unit test loads it). Public
+data for wider levels: iptoasn.com (`ip2asn-combined.tsv`, ASN), DB-IP Lite (ASN, country;
+CC BY 4.0).
 
 ## 14. Load test (`crates/wt-loadgen`, `loadtest/run.sh`)
 

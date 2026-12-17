@@ -7,7 +7,7 @@ use hashbrown::HashTable;
 use slab::Slab;
 use smallvec::SmallVec;
 
-use crate::{AnnounceEvent, ConnId, Key, Outbox, Request, TrackerError};
+use crate::{AnnounceEvent, ConnId, Groups, Key, MAX_GROUP_LEVELS, Outbox, Request, TrackerError};
 
 /// How receivers are chosen when the swarm has more peers than offers to send.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,6 +24,34 @@ pub enum OfferSelection {
     RandomSample,
 }
 
+/// Peer groups (spec §5.2): offers go first to peers in the announcer's own groups, finest
+/// level first, with a share sent to uniformly random others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PeerGroupSettings {
+    /// Group levels in use, `1..=MAX_GROUP_LEVELS`; ids at higher levels are ignored.
+    pub levels: u8,
+    /// Share of each announce's offers sent to uniformly random others, in permille
+    /// (`0..=1000`; the fractional offer is sent with that probability).
+    pub random_permille: u16,
+}
+
+/// Length of [`Shard::offer_counters`]: one counter per group level, then the random share,
+/// then the fill.
+pub const OFFER_COUNTERS: usize = MAX_GROUP_LEVELS + 2;
+/// Index of the random share in [`Shard::offer_counters`].
+pub const RANDOM_SHARE: usize = MAX_GROUP_LEVELS;
+/// Index of the fill in [`Shard::offer_counters`].
+pub const FILL: usize = MAX_GROUP_LEVELS + 1;
+
+/// A swarm gets group buckets when it reaches this many members...
+const BUCKETS_FROM: usize = 128;
+/// ...and loses them below this many; smaller swarms scan their slot groups.
+const BUCKETS_BELOW: usize = 64;
+/// Candidate sets up to this size are filtered linearly; larger ones are sampled.
+const LINEAR_PICK: usize = 16;
+/// `Level::bpos` of a member without a group at that level.
+const NOT_BUCKETED: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     /// Maximum number of offers forwarded per announce.
@@ -32,6 +60,8 @@ pub struct Settings {
     /// this are removed by [`Shard::expire`].
     pub announce_interval: u32,
     pub offer_selection: OfferSelection,
+    /// `Some`: peer groups replace `offer_selection` when a swarm has more peers than offers.
+    pub peer_groups: Option<PeerGroupSettings>,
 }
 
 impl Default for Settings {
@@ -40,6 +70,7 @@ impl Default for Settings {
             max_offers: 20,
             announce_interval: 20,
             offer_selection: OfferSelection::RandomSample,
+            peer_groups: None,
         }
     }
 }
@@ -70,6 +101,140 @@ struct Swarm {
     completed: u32,
     cursor: u32,
     info_hash: Key,
+    /// Peer groups only (`None` while off): boxed, so that `Swarm` grows by one pointer only.
+    groups: Option<Box<SwarmGroups>>,
+}
+
+/// A swarm's peer group state.
+#[derive(Default)]
+struct SwarmGroups {
+    /// The group ids of each slot, `levels` per slot, in slot order.
+    slots: Vec<u32>,
+    /// The slots per group, for swarms of `BUCKETS_FROM` members or more.
+    buckets: Option<Buckets>,
+}
+
+/// One group level of a swarm's buckets.
+struct Level {
+    /// Group id → positions in `Swarm::slots` of the members in that group (most groups of
+    /// a swarm have one or two members: inline).
+    map: HashMap<u32, SmallVec<[u32; 2]>, RandomState>,
+    /// Per slot position: its index in its group's list (`NOT_BUCKETED`: group id 0).
+    bpos: Vec<u32>,
+}
+
+/// A swarm's slots by group, per level. Kept in step with `Swarm::slots`: a push appends, and
+/// a slot swap-remove is mirrored before it happens.
+struct Buckets {
+    levels: Vec<Level>,
+}
+
+impl Buckets {
+    fn new(levels: usize) -> Self {
+        Self {
+            levels: (0..levels)
+                .map(|_| Level {
+                    map: HashMap::default(),
+                    bpos: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Adds the slot at `pos` (the new last one) with `groups`.
+    fn push(&mut self, pos: u32, groups: &[u32]) {
+        for (level, &g) in self.levels.iter_mut().zip(groups) {
+            if g == 0 {
+                level.bpos.push(NOT_BUCKETED);
+                continue;
+            }
+            let list = level.map.entry(g).or_default();
+            level.bpos.push(list.len() as u32);
+            list.push(pos);
+        }
+    }
+
+    /// Mirrors `slots.swap_remove(pos)` before it: removes the slot at `pos`, and the last
+    /// slot (`last`) takes position `pos`. `slot_groups`: the swarm's, still unchanged.
+    fn swap_remove(&mut self, pos: usize, last: usize, slot_groups: &[u32]) {
+        let levels = self.levels.len();
+        for (l, level) in self.levels.iter_mut().enumerate() {
+            let (removed, moved) = (
+                slot_groups[pos * levels + l],
+                slot_groups[last * levels + l],
+            );
+            if removed != 0 {
+                let i = level.bpos[pos] as usize;
+                let Entry::Occupied(mut list) = level.map.entry(removed) else {
+                    unreachable!("bucketed slot");
+                };
+                list.get_mut().swap_remove(i);
+                if let Some(&q) = list.get().get(i) {
+                    level.bpos[q as usize] = i as u32;
+                }
+                if list.get().is_empty() {
+                    list.remove();
+                }
+            }
+            if last != pos && moved != 0 {
+                let j = level.bpos[last] as usize;
+                level.map.get_mut(&moved).expect("bucketed slot")[j] = pos as u32;
+            }
+            level.bpos.swap_remove(pos);
+        }
+    }
+}
+
+/// Adds up to `k` uniformly random candidates to `chosen`, other than `my_pos` and the
+/// positions already chosen. The candidates are `at(0)..at(len)`.
+fn pick(
+    rng: &mut fastrand::Rng,
+    len: usize,
+    at: impl Fn(usize) -> u32,
+    k: usize,
+    my_pos: u32,
+    chosen: &mut SmallVec<[u32; 32]>,
+) {
+    if k == 0 {
+        return;
+    }
+    let taken = |p: u32, chosen: &SmallVec<[u32; 32]>| p == my_pos || chosen.contains(&p);
+    if len <= LINEAR_PICK {
+        // Partial Fisher-Yates over the free candidates.
+        let mut free: SmallVec<[u32; LINEAR_PICK]> =
+            (0..len).map(&at).filter(|&p| !taken(p, chosen)).collect();
+        for i in 0..k.min(free.len()) {
+            let j = rng.usize(i..free.len());
+            free.swap(i, j);
+            chosen.push(free[i]);
+        }
+        return;
+    }
+    // Rejection sampling: uniform over the free candidates; with the usual few offers most
+    // draws hit a free one.
+    let target = chosen.len() + k;
+    let mut attempts = 8 * k + 32;
+    while chosen.len() < target && attempts > 0 {
+        attempts -= 1;
+        let p = at(rng.usize(..len));
+        if !taken(p, chosen) {
+            chosen.push(p);
+        }
+    }
+    // Only when most candidates are taken: the rest in order from a random start.
+    if chosen.len() == target {
+        return;
+    }
+    let start = rng.usize(..len);
+    for i in 0..len {
+        if chosen.len() == target {
+            break;
+        }
+        let p = at((start + i) % len);
+        if !taken(p, chosen) {
+            chosen.push(p);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +272,11 @@ pub struct Shard {
     swarm_by_hash: HashTable<Idx>,
     peer_by_id: HashTable<Idx>,
     conn_peers: HashMap<ConnId, SmallVec<[Idx; 2]>, RandomState>,
+    /// Peer groups only: each peer's groups, `levels` per peer index (stale for freed
+    /// indices).
+    peer_groups: Vec<u32>,
+    /// Peer groups only: offers sent per level, random share and fill.
+    offers_by_level: [u64; OFFER_COUNTERS],
     hasher: RandomState,
     rng: fastrand::Rng,
     scratch: Vec<Idx>,
@@ -122,6 +292,8 @@ impl Shard {
             swarm_by_hash: HashTable::new(),
             peer_by_id: HashTable::new(),
             conn_peers: HashMap::default(),
+            peer_groups: Vec::new(),
+            offers_by_level: [0; OFFER_COUNTERS],
             hasher: RandomState::default(),
             rng: fastrand::Rng::with_seed(seed),
             scratch: Vec::new(),
@@ -148,10 +320,11 @@ impl Shard {
                 left_zero,
                 numwant,
                 offers,
+                groups,
             } => {
                 let completed = event == AnnounceEvent::Completed || left_zero;
                 self.announce(
-                    now, conn, info_hash, peer_id, completed, numwant, offers, out,
+                    now, conn, info_hash, peer_id, completed, numwant, offers, groups, out,
                 )
             }
             Request::Answer {
@@ -222,6 +395,7 @@ impl Shard {
         completed: bool,
         numwant: Option<u32>,
         offers: Option<&[O]>,
+        groups: &Groups,
         out: &mut impl Outbox<O>,
     ) -> Result<(), TrackerError> {
         let info_hash = Key::new(info_hash).ok_or(TrackerError::KeyTooLong)?;
@@ -242,7 +416,7 @@ impl Shard {
 
         let member = match peer {
             None => {
-                let p = self.insert_peer(peer_hash, peer_id, conn);
+                let p = self.insert_peer(peer_hash, peer_id, conn, groups);
                 self.add_member(p, swarm, now, completed)
             }
             Some(p) => match self.membership(p, swarm) {
@@ -280,7 +454,7 @@ impl Shard {
     #[allow(clippy::too_many_arguments)]
     fn send_offers<O>(
         &mut self,
-        swarm: Idx,
+        s: Idx,
         me: Idx,
         from_peer_id: &Key,
         info_hash: &Key,
@@ -288,8 +462,7 @@ impl Shard {
         numwant: u32,
         out: &mut impl Outbox<O>,
     ) {
-        let swarm = &mut self.swarms[swarm as usize];
-        let len = swarm.slots.len();
+        let len = self.swarms[s as usize].slots.len();
         if len <= 1 {
             return;
         }
@@ -299,6 +472,21 @@ impl Shard {
             .min(offers.len())
             .min(self.settings.max_offers as usize)
             .min(numwant as usize);
+
+        if let Some(groups) = self.settings.peer_groups {
+            if n == others {
+                self.offers_by_level[FILL] += n as u64;
+            } else if n > 0 {
+                let chosen = self.grouped_receivers(s, me, n, groups);
+                let slots = &self.swarms[s as usize].slots;
+                for (offer, &pos) in offers.iter().zip(&chosen) {
+                    out.offer(slots[pos as usize].conn, from_peer_id, info_hash, offer);
+                }
+                return;
+            }
+        }
+
+        let swarm = &mut self.swarms[s as usize];
 
         if n == others {
             // Enough offers for everyone else in the swarm.
@@ -349,6 +537,69 @@ impl Shard {
             }
         }
         swarm.cursor = idx as u32;
+    }
+
+    /// `n` distinct receivers (slot positions, never the announcer's) by peer groups (spec
+    /// §5.2): the random share first, then the announcer's group at each level, finest first,
+    /// then uniformly random others.
+    fn grouped_receivers(
+        &mut self,
+        s: Idx,
+        me: Idx,
+        n: usize,
+        settings: PeerGroupSettings,
+    ) -> SmallVec<[u32; 32]> {
+        let my_pos = self.members[me as usize].pos;
+        let swarm = &self.swarms[s as usize];
+        let len = swarm.slots.len();
+        let levels = settings.levels as usize;
+        let groups = swarm.groups.as_deref().expect("swarm groups");
+        let my_groups = &groups.slots[my_pos as usize * levels..][..levels];
+        let rng = &mut self.rng;
+        let mut chosen = SmallVec::new();
+        let all = |i| i as u32;
+
+        let share = n * settings.random_permille as usize;
+        let quota = share / 1000 + usize::from(rng.usize(..1000) < share % 1000);
+        pick(rng, len, all, quota, my_pos, &mut chosen);
+        self.offers_by_level[RANDOM_SHARE] += chosen.len() as u64;
+
+        for (l, &group) in my_groups.iter().enumerate() {
+            if chosen.len() == n {
+                break;
+            }
+            if group == 0 {
+                continue;
+            }
+            let before = chosen.len();
+            let scanned: SmallVec<[u32; BUCKETS_FROM]>;
+            let list: &[u32] = match &groups.buckets {
+                Some(buckets) => buckets.levels[l].map.get(&group).map_or(&[], |list| list),
+                None => {
+                    scanned = (groups.slots[l..].iter())
+                        .step_by(levels)
+                        .enumerate()
+                        .filter(|&(_, &g)| g == group)
+                        .map(|(pos, _)| pos as u32)
+                        .collect();
+                    &scanned
+                }
+            };
+            pick(
+                rng,
+                list.len(),
+                |i| list[i],
+                n - before,
+                my_pos,
+                &mut chosen,
+            );
+            self.offers_by_level[l] += (chosen.len() - before) as u64;
+        }
+
+        let before = chosen.len();
+        pick(rng, len, all, n - before, my_pos, &mut chosen);
+        self.offers_by_level[FILL] += (chosen.len() - before) as u64;
+        chosen
     }
 
     /// The connection of an answer's target, if the answer may be delivered: the swarm exists,
@@ -460,6 +711,7 @@ impl Shard {
                     completed: 0,
                     cursor: 0,
                     info_hash: *info_hash,
+                    groups: None,
                 }) as Idx;
                 e.insert(s);
                 s
@@ -467,12 +719,20 @@ impl Shard {
         }
     }
 
-    fn insert_peer(&mut self, hash: u64, peer_id: Key, conn: ConnId) -> Idx {
+    fn insert_peer(&mut self, hash: u64, peer_id: Key, conn: ConnId, groups: &Groups) -> Idx {
         let p = self.peers.insert(Peer {
             conn,
             members: SmallVec::new(),
             peer_id,
         }) as Idx;
+        if let Some(settings) = self.settings.peer_groups {
+            let levels = settings.levels as usize;
+            let at = p as usize * levels;
+            if self.peer_groups.len() < at + levels {
+                self.peer_groups.resize(at + levels, 0);
+            }
+            self.peer_groups[at..][..levels].copy_from_slice(&groups[..levels]);
+        }
         let peers = &self.peers;
         let hasher = &self.hasher;
         self.peer_by_id.insert_unique(hash, p, |&p| {
@@ -496,6 +756,22 @@ impl Shard {
             conn: peer.conn,
             member: m,
         });
+        if let Some(settings) = self.settings.peer_groups {
+            let levels = settings.levels as usize;
+            let groups = &self.peer_groups[p as usize * levels..][..levels];
+            let swarm_groups = swarm.groups.get_or_insert_default();
+            swarm_groups.slots.extend_from_slice(groups);
+            let pos = swarm.slots.len() - 1;
+            if let Some(buckets) = &mut swarm_groups.buckets {
+                buckets.push(pos as u32, groups);
+            } else if swarm.slots.len() >= BUCKETS_FROM {
+                let mut buckets = Buckets::new(levels);
+                for (pos, groups) in swarm_groups.slots.chunks_exact(levels).enumerate() {
+                    buckets.push(pos as u32, groups);
+                }
+                swarm_groups.buckets = Some(buckets);
+            }
+        }
         if completed {
             swarm.completed += 1;
         }
@@ -525,6 +801,20 @@ impl Shard {
         }
 
         let pos = member.pos as usize;
+        if let (Some(settings), Some(groups)) = (self.settings.peer_groups, &mut swarm.groups) {
+            // `last`: the last slot's position, and the slot count after the removal.
+            let (levels, last) = (settings.levels as usize, swarm.slots.len() - 1);
+            if last < BUCKETS_BELOW {
+                groups.buckets = None;
+            } else if let Some(buckets) = &mut groups.buckets {
+                buckets.swap_remove(pos, last, &groups.slots);
+            }
+            // The same swap-remove as `slots`.
+            groups
+                .slots
+                .copy_within(last * levels..(last + 1) * levels, pos * levels);
+            groups.slots.truncate(last * levels);
+        }
         swarm.slots.swap_remove(pos);
         if let Some(moved) = swarm.slots.get(pos) {
             self.members[moved.member as usize].pos = pos as u32;
@@ -564,6 +854,12 @@ impl Shard {
     }
 
     // ---- introspection ----
+
+    /// Peer groups only: offers sent per group level (`0..MAX_GROUP_LEVELS`), by the random
+    /// share, and by the fill (also every offer of an announce that reaches all others).
+    pub fn offer_counters(&self) -> [u64; OFFER_COUNTERS] {
+        self.offers_by_level
+    }
 
     pub fn swarm_count(&self) -> usize {
         self.swarms.len()
@@ -745,6 +1041,82 @@ impl Shard {
             || self.peer_by_id.len() != self.peers.len()
         {
             return Err("index table size mismatch".into());
+        }
+        self.check_buckets()
+    }
+
+    /// Peer groups: every live peer has groups; a swarm has buckets from `BUCKETS_FROM`
+    /// members and none below `BUCKETS_BELOW`; each slot is in exactly its group's list at
+    /// every level, and `bpos` points back to it.
+    fn check_buckets(&self) -> Result<(), String> {
+        let Some(settings) = self.settings.peer_groups else {
+            if !self.peer_groups.is_empty() || self.swarms.iter().any(|(_, s)| s.groups.is_some()) {
+                return Err("peer group state while peer groups are off".into());
+            }
+            return Ok(());
+        };
+        let levels = settings.levels as usize;
+        if let Some((p, _)) =
+            (self.peers.iter()).find(|&(p, _)| (p + 1) * levels > self.peer_groups.len())
+        {
+            return Err(format!("peer {p} has no groups"));
+        }
+        for (_, swarm) in &self.swarms {
+            let len = swarm.slots.len();
+            let Some(groups) = swarm.groups.as_deref() else {
+                return Err(format!("swarm {:?} has no groups", swarm.info_hash));
+            };
+            let groups_match = groups.slots.len() == len * levels
+                && swarm.slots.iter().enumerate().all(|(pos, slot)| {
+                    let peer = self.members[slot.member as usize].peer as usize;
+                    groups.slots[pos * levels..][..levels]
+                        == self.peer_groups[peer * levels..][..levels]
+                });
+            if !groups_match {
+                return Err(format!("swarm {:?}: slot groups", swarm.info_hash));
+            }
+            let Some(buckets) = &groups.buckets else {
+                if len >= BUCKETS_FROM {
+                    return Err(format!(
+                        "swarm {:?} of {len} has no buckets",
+                        swarm.info_hash
+                    ));
+                }
+                continue;
+            };
+            if len < BUCKETS_BELOW || buckets.levels.len() != levels {
+                return Err(format!("swarm {:?} has wrong buckets", swarm.info_hash));
+            }
+            for (l, level) in buckets.levels.iter().enumerate() {
+                if level.bpos.len() != len {
+                    return Err(format!(
+                        "swarm {:?} level {l}: bpos length",
+                        swarm.info_hash
+                    ));
+                }
+                let mut bucketed = 0;
+                for pos in 0..len {
+                    let group = groups.slots[pos * levels + l];
+                    let i = level.bpos[pos];
+                    let ok = if group == 0 {
+                        i == NOT_BUCKETED
+                    } else {
+                        bucketed += 1;
+                        level.map.get(&group).and_then(|list| list.get(i as usize))
+                            == Some(&(pos as u32))
+                    };
+                    if !ok {
+                        return Err(format!("swarm {:?} level {l} slot {pos}", swarm.info_hash));
+                    }
+                }
+                let listed: usize = level.map.values().map(|list| list.len()).sum();
+                if listed != bucketed || level.map.values().any(|list| list.is_empty()) {
+                    return Err(format!(
+                        "swarm {:?} level {l}: stray entries",
+                        swarm.info_hash
+                    ));
+                }
+            }
         }
         Ok(())
     }

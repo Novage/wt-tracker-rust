@@ -15,7 +15,7 @@ mod parse;
 use std::fmt;
 
 use smallvec::SmallVec;
-use wt_core::{ConnId, Request, Shard, TrackerError};
+use wt_core::{ConnId, Groups, NO_GROUPS, Request, Shard, TrackerError};
 
 pub use encode::{Batch, Count, Counters, Encoder};
 pub use owned::OwnedMessage;
@@ -100,14 +100,16 @@ pub fn handle_with<B: Backend>(
     frame: &[u8],
     out: &mut Encoder,
 ) -> Result<(), ProtoError> {
-    apply(shard, now, conn, &B::parse(frame)?, out)
+    apply(shard, now, conn, &NO_GROUPS, &B::parse(frame)?, out)
 }
 
 /// Applies a parsed message from `conn` to `shard`; outgoing messages are appended to `out`.
+/// `groups`: the connection's peer groups (`NO_GROUPS` when peer groups are off).
 pub fn apply(
     shard: &mut Shard,
     now: u32,
     conn: ConnId,
+    groups: &Groups,
     message: &Message<'_>,
     out: &mut Encoder,
 ) -> Result<(), ProtoError> {
@@ -129,6 +131,7 @@ pub fn apply(
                 left_zero: *left_zero,
                 numwant: *numwant,
                 offers: offers.as_deref(),
+                groups,
             },
             out,
         )?,

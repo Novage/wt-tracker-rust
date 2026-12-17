@@ -8,6 +8,10 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- Peer groups (`peerGroups`, off by default): offers go first to peers on the announcer's own
+  network (same IPv4 address / IPv6 /64), site (/24, /48), provider block (/16, /32; on by
+  default only without files) and groups from CSV range files (company site map, ASN, country), finest first, with a random
+  share (default 25%) so a swarm does not split. New metric `wt_offers_by_level_total`.
 - `maxPendingConnections` (default 16384): connections still in their TLS / HTTP handshake are
   limited; at the limit a worker stops accepting until one finishes, so overload waits in the
   kernel's accept queue instead of growing memory. In production an overload on 2026-12-08 left

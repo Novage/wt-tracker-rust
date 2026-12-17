@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use common::{Event, Recorder};
 use proptest::prelude::*;
-use wt_core::{AnnounceEvent, ConnId, OfferSelection, Request, Settings, Shard};
+use wt_core::{AnnounceEvent, ConnId, OfferSelection, PeerGroupSettings, Request, Settings, Shard};
 
 const CONNS: u8 = 4;
 const PEERS: u8 = 6;
@@ -190,6 +190,8 @@ fn apply_to_shard(shard: &mut Shard, now: u32, op: &Op, out: &mut Recorder) {
                         left_zero: false,
                         numwant: Some(5),
                         offers: Some(&[1u32, 2, 3, 4, 5]),
+                        // Connections 0/1 and 2/3 share a site; each is its own network.
+                        groups: &[conn as u32 + 1, conn as u32 / 2 + 1, 0, 0, 0, 0, 0, 0],
                     },
                     out,
                 )
@@ -320,11 +322,16 @@ fn check(shard: &Shard, model: &Model, out: &Recorder, op: &Op) -> Result<(), Te
     Ok(())
 }
 
-fn run(ops: &[Op], offer_selection: OfferSelection) -> Result<(), TestCaseError> {
+fn run(
+    ops: &[Op],
+    offer_selection: OfferSelection,
+    peer_groups: Option<PeerGroupSettings>,
+) -> Result<(), TestCaseError> {
     let settings = Settings {
         max_offers: 20,
         announce_interval: INTERVAL,
         offer_selection,
+        peer_groups,
     };
     let mut shard = Shard::new(settings, 42);
     let mut model = Model::default();
@@ -343,16 +350,22 @@ proptest! {
 
     #[test]
     fn shard_matches_model_random(ops in prop::collection::vec(op(), 1..200)) {
-        run(&ops, OfferSelection::RandomWindow)?;
+        run(&ops, OfferSelection::RandomWindow, None)?;
     }
 
     #[test]
     fn shard_matches_model_round_robin(ops in prop::collection::vec(op(), 1..200)) {
-        run(&ops, OfferSelection::RoundRobin)?;
+        run(&ops, OfferSelection::RoundRobin, None)?;
     }
 
     #[test]
     fn shard_matches_model_random_sample(ops in prop::collection::vec(op(), 1..200)) {
-        run(&ops, OfferSelection::RandomSample)?;
+        run(&ops, OfferSelection::RandomSample, None)?;
+    }
+
+    #[test]
+    fn shard_matches_model_peer_groups(ops in prop::collection::vec(op(), 1..200)) {
+        let groups = PeerGroupSettings { levels: 2, random_permille: 250 };
+        run(&ops, OfferSelection::RandomSample, Some(groups))?;
     }
 }

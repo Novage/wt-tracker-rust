@@ -15,7 +15,7 @@ use slab::Slab;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{LocalSet, spawn_local};
-use wt_core::{ConnId, Key, Outbox, Shard};
+use wt_core::{ConnId, Groups, Key, NO_GROUPS, Outbox, Shard};
 use wt_proto::{Batch, Count, Encoder, Message, OwnedMessage, ProtoError};
 
 use crate::conn;
@@ -28,11 +28,12 @@ use crate::{Phase, Shared};
 /// Events between workers. Sent in batches (`Vec<Event>`), one channel send per destination per
 /// scheduler tick.
 pub(crate) enum Event {
-    /// A parsed message for this worker's shard, from a connection of another worker. Boxed:
-    /// events travel in `Vec` batches and most are small `Deliver`s.
+    /// A parsed message for this worker's shard, from a connection of another worker, with
+    /// the connection's peer groups. Boxed: events travel in `Vec` batches and most are small
+    /// `Deliver`s.
     Request {
         conn: ConnId,
-        message: Box<OwnedMessage>,
+        message: Box<(Groups, OwnedMessage)>,
     },
     /// The connection closed: remove its peers from this shard.
     Disconnect { conn: ConnId },
@@ -98,6 +99,8 @@ pub(crate) struct ShardStats {
     pub http: [u64; HttpRoute::COUNT],
     /// Peers removed by expiry.
     pub expired: u64,
+    /// Peer groups: offers sent per level, by the random share and by the fill.
+    pub offers_by_level: [u64; wt_core::OFFER_COUNTERS],
 }
 
 /// A shard's largest swarms `(info_hash key, peers)`, and its swarm count.
@@ -173,6 +176,8 @@ struct ConnEntry {
     placed: bool,
     /// The request's `Origin` header (`""`: none), for `/origins`.
     origin: Box<str>,
+    /// Its peer groups (spec §13.9), sent with each of its requests.
+    groups: Groups,
 }
 
 /// `ConnId` layout: worker (8 bits) | generation (24) | slot (32).
@@ -375,7 +380,12 @@ impl Worker {
 
     /// Registers a WebSocket connection: its id, writer wake-up and reader stop signal.
     /// `placed`: the connection already handled its first message (it moved here).
-    pub fn register(&self, placed: bool, origin: Box<str>) -> (ConnId, Rc<Notify>, Rc<Notify>) {
+    pub fn register(
+        &self,
+        placed: bool,
+        origin: Box<str>,
+        groups: Groups,
+    ) -> (ConnId, Rc<Notify>, Rc<Notify>) {
         let generation = self.next_generation.get().wrapping_add(1) & 0xFF_FFFF;
         self.next_generation.set(generation);
         let notify = Rc::new(Notify::new());
@@ -390,6 +400,7 @@ impl Worker {
             closing: false,
             placed,
             origin,
+            groups,
         });
         if placed {
             self.moved_in.set(self.moved_in.get() + 1);
@@ -662,19 +673,34 @@ impl Worker {
         } else {
             self.remote_requests.set(self.remote_requests.get() + 1);
             // The frame is in the shared read buffer: one copy for the other worker.
-            let message = Box::new(OwnedMessage::copy_from(frame, message));
+            let message = OwnedMessage::copy_from(frame, message);
+            let message = Box::new((self.groups_of(conn), message));
             self.push_remote(shard, Event::Request { conn, message });
             Ok(())
         }
     }
 
+    /// The peer groups of a connection of this worker (`NO_GROUPS` when off).
+    fn groups_of(&self, conn: ConnId) -> Groups {
+        if self.shared.peer_groups.is_none() {
+            return NO_GROUPS;
+        }
+        self.conns
+            .borrow()
+            .get(conn_slot(conn))
+            .filter(|e| e.generation == conn_generation(conn))
+            .map_or(NO_GROUPS, |e| e.groups)
+    }
+
     fn apply_local(self: &Rc<Self>, conn: ConnId, message: &Message<'_>) -> Result<(), ProtoError> {
+        let groups = self.groups_of(conn);
         let (result, batch) = {
             let mut encoder = self.encoder.borrow_mut();
             let result = wt_proto::apply(
                 &mut self.shard.borrow_mut(),
                 self.now(),
                 conn,
+                &groups,
                 message,
                 &mut encoder,
             );
@@ -728,7 +754,8 @@ impl Worker {
                 for event in events {
                     match event {
                         Event::Request { conn, message } => {
-                            let misrouted = self.misrouted(&shard, &message.message());
+                            let (groups, request) = &*message;
+                            let misrouted = self.misrouted(&shard, &request.message());
                             if let Some(owner) = misrouted {
                                 // Rare: the binding changed while the request was in flight.
                                 self.push_remote(owner, Event::Request { conn, message });
@@ -739,7 +766,8 @@ impl Worker {
                                 &mut shard,
                                 now,
                                 conn,
-                                &message.message(),
+                                groups,
+                                &request.message(),
                                 &mut encoder,
                             ) {
                                 self.reject(&e, conn, None);
@@ -867,6 +895,7 @@ impl Worker {
             rejected: self.rejected.get(),
             http: self.http.get(),
             expired: self.expired.get(),
+            offers_by_level: shard.offer_counters(),
         }
     }
 

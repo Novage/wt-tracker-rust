@@ -1,0 +1,15 @@
+# Peer groups level file (docs/SPEC.md §13.9): a company site map.
+# One entry per line: network,label  (CIDR or one address)  or  start,end,label.
+# Fields separated by "," or tab; further columns ignored; "#" starts a comment line.
+# A range inside another wins inside it, so a site can be cut out of a wider network.
+#
+# config.json:
+#   "peerGroups": { "enabled": true, "files": ["/etc/wt-tracker/sites.csv"] }
+# Levels then: sameNetwork, sameSite, sites.csv, any peer.
+10.0.0.0/8,head-office
+10.1.0.0/16,kyiv-office
+10.2.0.0/16,lviv-office
+10.2.40.0/24,lviv-warehouse
+192.0.2.0,192.0.2.127,vpn-users
+2001:db8:100::/48,kyiv-office
+2001:db8:200::/48,lviv-office

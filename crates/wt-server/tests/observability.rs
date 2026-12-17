@@ -549,3 +549,53 @@ async fn origins_count_a_moved_connection_once() {
     let n = keep.len() as u64;
     wait_origins(&server, &[("https://m.example", n, n)]).await;
 }
+
+/// Spec §13.9: with peer groups on, offers go to the announcer's own groups first, and
+/// `wt_offers_by_level_total` counts them per level. Every test client is 127.0.0.1, so all
+/// peers share the `sameNetwork` group. `hash` placement over 2 workers and 6 swarms: requests
+/// also reach the other worker's shard (owners are random per server; all 6 on one worker: 1 in
+/// 32), with the connection's groups.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_groups_send_offers_to_the_own_network() {
+    let dir = std::env::temp_dir().join(format!("wt-peer-groups-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let table = dir.join("loopback.csv");
+    std::fs::write(&table, "# test\n127.0.0.0/8,loopback\n").unwrap();
+    let server = start(&format!(
+        r#"{{"servers":[{{"server":{{"host":"127.0.0.1","port":0}}}}],"workers":2,"placement":"hash",
+            "peerGroups":{{"enabled":true,"files":[{}],"randomShare":0}}}}"#,
+        serde_json::to_string(&table).unwrap()
+    ));
+    for k in 0..6 {
+        let h = &format!("hgroups{k:013}");
+        let mut conns = Vec::new();
+        for i in 0..12 {
+            let mut ws = connect(&server).await;
+            send(&mut ws, &announce(h, &format!("{h}-p{i}"), 0)).await;
+            recv(&mut ws).await.unwrap();
+            conns.push(ws);
+        }
+        // 5 offers to 11 others: all from the first level.
+        send(&mut conns[0], &announce(h, &format!("{h}-p0"), 5)).await;
+        recv(&mut conns[0]).await.unwrap();
+    }
+    let level = |l: &'static str| [("level", l)];
+    wait_metric(
+        &server,
+        "wt_offers_by_level_total",
+        &level("sameNetwork"),
+        30,
+    )
+    .await;
+    let m = metrics(&server).await;
+    for l in ["sameSite", "loopback.csv", "random", "fill"] {
+        assert_eq!(m.sum("wt_offers_by_level_total", &level(l)), 0, "{l}");
+    }
+    assert!(m.0.iter().any(|(n, labels, _)| {
+        n == "wt_offers_by_level_total"
+            && labels
+                .iter()
+                .any(|(k, v)| k == "level" && v == "loopback.csv")
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}

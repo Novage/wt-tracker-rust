@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use wt_core::{OfferSelection, Settings};
+use wt_core::{OfferSelection, PeerGroupSettings, Settings};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +50,45 @@ pub struct Config {
     /// absent (spec §13.7).
     #[serde(default)]
     pub metrics: Option<MetricsConfig>,
+    /// Offers first to peers on the same network (spec §13.9); off by default.
+    #[serde(default)]
+    pub peer_groups: PeerGroupsConfig,
+}
+
+/// `peerGroups` (spec §13.9). The levels come from [`crate::groups::levels`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerGroupsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Same IPv4 address / IPv6 /64.
+    #[serde(default = "yes")]
+    pub same_network: bool,
+    /// Same IPv4 /24 / IPv6 /48.
+    #[serde(default = "yes")]
+    pub same_site: bool,
+    /// Same IPv4 /16 / IPv6 /32. Default: on without `files`, off with them.
+    #[serde(default)]
+    pub same_provider_block: Option<bool>,
+    /// CSV range tables, one level each, in order; `"providerBlock"` places that level.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Share of each announce's offers sent to random peers, `0`–`1`.
+    #[serde(default = "default_random_share")]
+    pub random_share: f64,
+}
+
+impl Default for PeerGroupsConfig {
+    fn default() -> Self {
+        serde_json::from_str("{}").unwrap()
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_random_share() -> f64 {
+    0.25
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -293,10 +332,23 @@ impl Config {
             Some("round_robin") => OfferSelection::RoundRobin,
             Some(other) => return Err(format!("unknown tracker.offerSelection '{other}'")),
         };
+        let groups = &self.peer_groups;
+        let peer_groups = if groups.enabled {
+            if !(0.0..=1.0).contains(&groups.random_share) {
+                return Err("peerGroups.randomShare must be between 0 and 1".into());
+            }
+            Some(PeerGroupSettings {
+                levels: crate::groups::levels(groups)?.len() as u8,
+                random_permille: (groups.random_share * 1000.0).round() as u16,
+            })
+        } else {
+            None
+        };
         Ok(Settings {
             max_offers: self.tracker.max_offers,
             announce_interval: self.tracker.announce_interval,
             offer_selection,
+            peer_groups,
         })
     }
 
@@ -351,6 +403,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_groups_are_off_by_default_and_map_to_tracker_settings() {
+        assert_eq!(
+            Config::default().tracker_settings().unwrap().peer_groups,
+            None
+        );
+        let on = Config::from_json(r#"{"peerGroups":{"enabled":true,"randomShare":0.3}}"#)
+            .unwrap()
+            .tracker_settings()
+            .unwrap()
+            .peer_groups;
+        assert_eq!(
+            on,
+            Some(PeerGroupSettings {
+                levels: 3,
+                random_permille: 300
+            })
+        );
+        for bad in [
+            r#"{"peerGroups":{"enabled":true,"randomShare":1.5}}"#,
+            r#"{"peerGroups":{"enabled":true,"files":["providerBlock","providerBlock"]}}"#,
+        ] {
+            assert!(Config::from_json(bad).is_err(), "{bad}");
+        }
+        // Not checked while off.
+        assert!(Config::from_json(r#"{"peerGroups":{"randomShare":7}}"#).is_ok());
+    }
 
     #[test]
     fn the_removed_tls_reload_interval_is_warned_about() {
